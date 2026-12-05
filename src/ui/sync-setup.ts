@@ -7,6 +7,7 @@ const MNEMONIC_DISPLAY = 'mnemonic-words';
 const CREATE_SUCCESS = 'create-success';
 const JOIN_SUCCESS = 'join-success';
 const JOIN_LOADING = 'join-loading';
+const DEFAULT_WORD_COUNT = 24; // New chains; 12 stays selectable
 
 interface SyncConfig {
   enabled: boolean;
@@ -176,7 +177,7 @@ function getSelectedWordCount(): number {
       return parseInt(input.value);
     }
   }
-  return 12;
+  return DEFAULT_WORD_COUNT;
 }
 
 function displayMnemonic(mnemonic: string): void {

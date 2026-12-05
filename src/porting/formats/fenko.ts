@@ -12,6 +12,10 @@ import { CsvRow, csvHeaders, parseCsv, parseCsvGrid, toCsv } from '../csv';
 import { makeOtp } from '../otp';
 import { base32Encode } from '../../crypto/totp';
 import { backupSourceOf, hasBackupFlags, normalizeBackupFlags } from '../../sync/backup-flags';
+import { isSupportedAlgorithm, passkeyAlgorithm } from '../../utils/algorithms';
+import { t } from '../../i18n';
+import { readBackup, UnsupportedBackupError } from '../backup-format';
+import { readFolderState } from '../../sync/folders';
 
 type Json = Record<string, unknown>;
 
@@ -97,24 +101,42 @@ function headersOf(text: string): string[] {
   return csvHeaders(withoutComments(text));
 }
 
-/** The native `{passkeys, totpEntries}` backup this extension writes. */
+/**
+ * The native backup, from the extension or the mobile app, v1 or v2. A
+ * backup from a newer format is claimed here so parse can refuse it, rather
+ * than falling through to "unrecognised file".
+ */
 export const fenkoJson: FormatParser = {
   id: 'fenko-json',
   label: 'Fenko Vault backup (JSON)',
   extensions: ['.json'],
 
   detect(input) {
-    const json = asObject(input.json);
-    return Boolean(json && (Array.isArray(json.passkeys) || Array.isArray(json.totpEntries)));
+    try {
+      return readBackup(input.json) !== null;
+    } catch (error) {
+      return error instanceof UnsupportedBackupError;
+    }
   },
 
   parse(input) {
     const result = emptyImport(fenkoJson.id, fenkoJson.label);
-    const json = asObject(input.json) as Json;
+    const vault = readBackup(input.json);
 
-    for (const raw of (json.passkeys as unknown[]) || []) {
+    for (const raw of vault?.passkeys || []) {
       const passkey = asObject(raw);
       if (!passkey?.privateKey || !passkey.rpId) continue;
+      // A key type this build cannot sign with is skipped, never coerced to ES256.
+      const algorithm = passkeyAlgorithm(passkey);
+      if (!isSupportedAlgorithm(algorithm)) {
+        result.warnings.push(
+          t('importUnsupportedAlgorithm', {
+            site: str(passkey.rpId),
+            algorithm: str(passkey.algorithm),
+          })
+        );
+        continue;
+      }
       const user = asObject(passkey.user) || {};
       result.passkeys.push({
         credentialId: str(passkey.credentialId || passkey.id),
@@ -126,12 +148,13 @@ export const fenkoJson: FormatParser = {
         counter: Number(passkey.counter) || 0,
         createdAt: Number(passkey.createdAt) || Date.now(),
         backup: nativeBackup(passkey),
+        algorithm,
         ...(nonEmptyString(passkey.id) && { id: passkey.id }),
         ...(nonEmptyString(passkey.prfKey) && { prfKey: passkey.prfKey }),
       });
     }
 
-    for (const raw of (json.totpEntries as unknown[]) || []) {
+    for (const raw of vault?.totpEntries || []) {
       const entry = asObject(raw);
       if (!entry?.secretB64) continue;
       try {
@@ -154,6 +177,11 @@ export const fenkoJson: FormatParser = {
       } catch (error) {
         result.warnings.push(`TOTP ${str(entry.issuer)}: ${(error as Error).message}`);
       }
+    }
+
+    const folders = readFolderState(vault);
+    if (folders.folders.length > 0 || folders.memberships.length > 0) {
+      result.folders = folders;
     }
 
     return result;

@@ -12,6 +12,8 @@ export const PASSKEY_VAULT_AAGUID = new Uint8Array([
   0xd2, 0x71, 0x7a, 0x32, 0x98, 0x51, 0x48, 0xa8, 0x99, 0x61, 0xb2, 0x64, 0xc9, 0x7a, 0x41, 0x1a,
 ]);
 
+const MAJOR_UNSIGNED = 0;
+const MAJOR_NEGATIVE = 1;
 const MAJOR_BYTES = 2;
 const MAJOR_TEXT = 3;
 const MAJOR_MAP = 5;
@@ -51,8 +53,19 @@ export function encodeByteString(bytes: Uint8Array): number[] {
   return [...encodeHead(MAJOR_BYTES, bytes.length), ...bytes];
 }
 
-/** COSE algorithm identifier for ES256 (RFC 9053), the only key type the vault issues. */
+/** COSE algorithm identifier for ES256 (RFC 9053). */
 export const COSE_ALG_ES256 = -7;
+
+/** COSE key type AKP, "Algorithm Key Pair" (RFC 9964 §8.1.2.1). */
+const COSE_KTY_AKP = 7;
+const COSE_LABEL_KTY = 1;
+const COSE_LABEL_ALG = 3;
+/** AKP `pub` key parameter (RFC 9964 §8.1.3.1). */
+const COSE_LABEL_AKP_PUB = -1;
+
+function encodeInt(value: number): number[] {
+  return value >= 0 ? encodeHead(MAJOR_UNSIGNED, value) : encodeHead(MAJOR_NEGATIVE, -1 - value);
+}
 
 /**
  * Encode a raw P-256 public key (65 bytes, uncompressed) into COSE Key format.
@@ -73,6 +86,26 @@ export function rawPublicKeyToCose(rawKey: ArrayBuffer): Uint8Array {
   for (let i = 0; i < y.length; i++) coseKey.push(y[i]);
 
   return new Uint8Array(coseKey);
+}
+
+/**
+ * COSE_Key for an ML-DSA public key, as RFC 9964 §3 and §8.1 define it:
+ * kty AKP (7), alg (-48 ML-DSA-44 / -49 ML-DSA-65), pub (-1) the raw FIPS 204
+ * public key, with no extra encoding in COSE. Keys in CTAP2 canonical order
+ * (1, 3, -1), as for the ES256 key above.
+ *
+ *   { 1: 7, 3: -49, -1: h'<1952 bytes>' }
+ */
+export function mlDsaPublicKeyToCose(algorithm: number, publicKey: Uint8Array): Uint8Array {
+  return new Uint8Array([
+    ...encodeMapHeader(3),
+    ...encodeInt(COSE_LABEL_KTY),
+    ...encodeInt(COSE_KTY_AKP),
+    ...encodeInt(COSE_LABEL_ALG),
+    ...encodeInt(algorithm),
+    ...encodeInt(COSE_LABEL_AKP_PUB),
+    ...encodeByteString(publicKey),
+  ]);
 }
 
 /**
@@ -133,6 +166,8 @@ export interface AuthenticatorDataOptions {
   backupState?: boolean;
   /** Authenticator model identifier written into attested credential data. */
   aaguid?: Uint8Array;
+  /** COSE_Key to embed; defaults to the ES256 encoding of the raw public key. */
+  cosePublicKey?: Uint8Array;
 }
 
 /**
@@ -172,11 +207,12 @@ export async function createAuthenticatorData(
   const counterBytes = new Uint8Array(4);
   new DataView(counterBytes.buffer).setUint32(0, counter, false);
 
-  if (includeAttestedCredentialData && credentialId && publicKeyRaw) {
+  const cosePublicKey =
+    options.cosePublicKey ?? (publicKeyRaw ? rawPublicKeyToCose(publicKeyRaw) : null);
+  if (includeAttestedCredentialData && credentialId && cosePublicKey) {
     const aaguid = options.aaguid ?? PASSKEY_VAULT_AAGUID;
     const credentialIdLength = new Uint8Array(2);
     new DataView(credentialIdLength.buffer).setUint16(0, credentialId.length, false);
-    const cosePublicKey = rawPublicKeyToCose(publicKeyRaw);
 
     const authData = new Uint8Array(
       rpIdHash.length +

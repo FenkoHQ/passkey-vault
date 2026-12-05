@@ -94,6 +94,7 @@ public final class PasskeyCredentialProviderService extends CredentialProviderSe
 
             for (ProviderVaultStore.PasskeyRecord passkey : passkeys) {
                 if (rpId != null && rpId.length() > 0 && !rpId.equals(passkey.rpId)) continue;
+                if (!passkey.isSignable()) continue;
                 if (!ProviderVaultStore.requestAllowsCredential(requestJson, passkey.credentialId)) continue;
                 response.addCredentialEntry(new CredentialEntry(option, credentialSlice(option, passkey)));
                 count++;

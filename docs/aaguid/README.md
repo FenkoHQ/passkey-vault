@@ -58,8 +58,10 @@ drop the registry entry).
 
 Relying parties and browsers resolve an AAGUID to a display name and icon
 through the FIDO Alliance Metadata Service (MDS). Fenko Vault is listed there
-as a FIDO2 non-CTAP passkey provider: `none` attestation, ES256 only,
-software key protection. The statement submitted on 2026-11-04 is
+as a FIDO2 non-CTAP passkey provider: `none` attestation, ES256,
+software key protection. The browser extension also issues ML-DSA-44 and
+ML-DSA-65 passkeys (RFC 9964) when a site prefers them; the statement does
+not list those yet. The statement submitted on 2026-11-04 is
 [`mds-statement.json`](./mds-statement.json).
 
 The older community registry (`passkeydeveloper/passkey-authenticator-aaguids`)

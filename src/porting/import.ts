@@ -8,7 +8,14 @@
  * (normalising private keys and deriving public keys).
  */
 
-import { arrayBufferToBase64, arrayBufferToBase64URL } from '../utils/base64';
+import {
+  arrayBufferToBase64,
+  arrayBufferToBase64URL,
+  decodeBase64Flexible,
+  uint8ArrayToBase64,
+} from '../utils/base64';
+import { ES256, isMlDsa } from '../utils/algorithms';
+import { mlDsaPublicKey } from '../crypto/ml-dsa';
 import { StoredTotpEntry } from '../crypto/totp-store';
 import { derivePublicKeyBase64, toPkcs8Base64 } from './keys';
 import {
@@ -25,6 +32,7 @@ import { AUTHENTICATOR_PARSERS } from './formats/authenticators';
 import { MANAGER_PARSERS } from './formats/managers';
 import { FENKO_PARSERS } from './formats/fenko';
 import { cxf } from './formats/cxf';
+import type { FolderState } from '../sync/folders';
 
 const CREDENTIAL_ID_BYTES = 16;
 const PASSKEY_TYPE = 'public-key';
@@ -52,6 +60,7 @@ export interface StoredPasskeyRecord extends BackupFields {
   createdAt: number;
   counter: number;
   prfKey?: string;
+  algorithm?: number;
 }
 
 export interface ExistingVault {
@@ -74,6 +83,8 @@ export interface MaterializedImport {
    */
   backupRepairs: BackupRepair[];
   warnings: string[];
+  /** A Fenko backup's folders, passed through for the vault to restore. */
+  folders?: FolderState;
 }
 
 /** Accepted file extensions, for the file picker. */
@@ -170,9 +181,31 @@ function normalizeCredentialId(value: string): string {
   return trimmed.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+/**
+ * The stored private and public key. An ML-DSA key is its 32-byte seed
+ * (RFC 9964 §4) and the public key is derived from it, so a file cannot pair
+ * a seed with someone else's public key. Anything else is P-256.
+ */
+async function storedKeys(
+  passkey: PortablePasskey
+): Promise<{ privateKey: string; publicKey: string }> {
+  const algorithm = passkey.algorithm ?? ES256;
+  if (!isMlDsa(algorithm)) {
+    const privateKey = await toPkcs8Base64(passkey.privateKey);
+    return { privateKey, publicKey: await derivePublicKeyBase64(privateKey) };
+  }
+  if (typeof passkey.privateKey !== 'string') {
+    throw new Error('Missing private key');
+  }
+  const seed = new Uint8Array(decodeBase64Flexible(passkey.privateKey.trim()));
+  return {
+    privateKey: uint8ArrayToBase64(seed),
+    publicKey: uint8ArrayToBase64(mlDsaPublicKey(algorithm, seed)),
+  };
+}
+
 async function toStoredPasskey(passkey: PortablePasskey): Promise<StoredPasskeyRecord> {
-  const privateKey = await toPkcs8Base64(passkey.privateKey);
-  const publicKey = await derivePublicKeyBase64(privateKey);
+  const { privateKey, publicKey } = await storedKeys(passkey);
   const credentialId = normalizeCredentialId(passkey.credentialId);
 
   const record: StoredPasskeyRecord = {
@@ -190,6 +223,8 @@ async function toStoredPasskey(passkey: PortablePasskey): Promise<StoredPasskeyR
     publicKey,
     createdAt: passkey.createdAt || Date.now(),
     counter: passkey.counter || 0,
+    // Only Fenko's own backup records an algorithm; every other source is P-256.
+    algorithm: passkey.algorithm ?? ES256,
     ...(passkey.prfKey && { prfKey: passkey.prfKey }),
   };
 
@@ -289,6 +324,7 @@ export async function materialize(
     duplicateTotp,
     backupRepairs,
     warnings,
+    ...(parsed.folders && { folders: parsed.folders }),
   };
 }
 

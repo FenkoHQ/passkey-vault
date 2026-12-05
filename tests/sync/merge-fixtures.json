@@ -128,5 +128,31 @@
     "winner": "manual",
     "counter": 1,
     "backupEligible": false
+  },
+  {
+    "name": "a newer copy without a key type keeps the other copy's",
+    "local": {
+      "id": "p",
+      "credentialId": "cA",
+      "rpId": "example.com",
+      "privateKey": "keep",
+      "createdAt": 1,
+      "counter": 2,
+      "label": "v5",
+      "algorithm": -8
+    },
+    "remote": {
+      "id": "p",
+      "credentialId": "cA",
+      "rpId": "example.com",
+      "privateKey": "keep",
+      "createdAt": 1,
+      "updatedAt": 6,
+      "counter": 1,
+      "label": "v4"
+    },
+    "winner": "v4",
+    "counter": 2,
+    "algorithm": -8
   }
 ]
