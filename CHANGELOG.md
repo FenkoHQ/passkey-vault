@@ -6,7 +6,7 @@ All notable changes to Passkey Vault are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.13.0] - 2026-12-06
+## [0.13.1] - 2026-12-06
 
 ### Added
 
