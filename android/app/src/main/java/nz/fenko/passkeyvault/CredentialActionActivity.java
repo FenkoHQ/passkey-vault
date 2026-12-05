@@ -49,6 +49,10 @@ public final class CredentialActionActivity extends Activity {
                 finishGetError(GetCredentialException.TYPE_NO_CREDENTIAL, "Passkey not found");
                 return;
             }
+            if (!passkey.isSignable()) {
+                finishGetError(GetCredentialException.TYPE_NO_CREDENTIAL, "Passkey key type not supported here");
+                return;
+            }
 
             GetCredentialRequest request = getIntent().getParcelableExtra(
                     CredentialProviderService.EXTRA_GET_CREDENTIAL_REQUEST);

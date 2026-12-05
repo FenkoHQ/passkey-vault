@@ -14,6 +14,7 @@
  */
 
 import { BackupFlags, PRE_UPGRADE_BACKUP_FLAGS, normalizeBackupFlags } from '../sync/backup-flags';
+import type { MlDsaIssuance } from '../utils/algorithms';
 
 export const WEBAUTHN_FLAGS_KEY = 'webauthn_flags';
 
@@ -49,6 +50,8 @@ export interface WebAuthnFlagSettings {
   signCounter: SignCounterMode;
   attachment: AttachmentMode;
   aaguid: AaguidMode;
+  /** Make a new passkey ML-DSA when the site prefers it. Existing passkeys are unaffected. */
+  mlDsa: MlDsaIssuance;
 }
 
 export const DEFAULT_WEBAUTHN_FLAGS: WebAuthnFlagSettings = {
@@ -60,6 +63,7 @@ export const DEFAULT_WEBAUTHN_FLAGS: WebAuthnFlagSettings = {
   signCounter: 'increment',
   attachment: 'cross-platform',
   aaguid: 'vault',
+  mlDsa: 'on',
 };
 
 function pick<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
@@ -101,6 +105,7 @@ export function normalizeWebAuthnFlags(raw: unknown): WebAuthnFlagSettings {
       DEFAULT_WEBAUTHN_FLAGS.attachment
     ),
     aaguid: pick(input.aaguid, ['vault', 'zero'] as const, DEFAULT_WEBAUTHN_FLAGS.aaguid),
+    mlDsa: pick(input.mlDsa, ['on', 'off'] as const, DEFAULT_WEBAUTHN_FLAGS.mlDsa),
   };
 }
 

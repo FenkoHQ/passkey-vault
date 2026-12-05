@@ -21,6 +21,9 @@ const STORAGE_KEYS = {
   ENCRYPTED_SYNC_CONFIG: 'passext_encrypted_sync_config',
   ENCRYPTED_PASSKEYS: 'passext_encrypted_passkeys',
   ENCRYPTED_TOTP_ENTRIES: 'passext_encrypted_totp_entries',
+  ENCRYPTED_FOLDERS: 'passext_encrypted_folders',
+  ENCRYPTED_SYNC_JOURNAL: 'passext_encrypted_sync_journal',
+  ENCRYPTED_CHAIN_SEEDS: 'passext_encrypted_chain_seeds',
   ENCRYPTION_SALT: 'passext_encryption_salt',
 } as const;
 
@@ -67,7 +70,13 @@ export interface SecureStorageConfig {
 export interface DecryptedVault {
   passkeys: Record<string, unknown>[];
   totpEntries: Record<string, unknown>[];
+  /** Folders and membership; null when the vault never had any. */
+  folders: Record<string, unknown> | null;
   syncConfig: SecureStorageConfig | null;
+  /** The local sync journal; null when there is none. */
+  syncJournal: Record<string, unknown> | null;
+  /** Seeds of extra sync chains by chain id; null when there are none. */
+  chainSeeds: Record<string, string> | null;
 }
 
 export interface EncryptedData {
@@ -583,6 +592,77 @@ export class SecureStorage {
     return false;
   }
 
+  /** Folders and membership as one blob, so the two always land together. */
+  async storeFolders(
+    folders: Record<string, unknown>,
+    activity = StorageActivity.Record
+  ): Promise<void> {
+    this.ensureUnlocked();
+
+    const encrypted = encryptData(JSON.stringify(folders), this.encryptionKey!);
+    await chrome.storage.local.set({
+      [STORAGE_KEYS.ENCRYPTED_FOLDERS]: encrypted,
+    });
+
+    if (activity === StorageActivity.Record) {
+      this.resetAutoLock();
+    }
+  }
+
+  /** Null when absent or unreadable; callers treat that as no folders. */
+  async getFolders(activity = StorageActivity.Record): Promise<Record<string, unknown> | null> {
+    this.ensureUnlocked();
+
+    try {
+      const folders = await this.readEncrypted<Record<string, unknown>>(
+        STORAGE_KEYS.ENCRYPTED_FOLDERS
+      );
+      if (activity === StorageActivity.Record) {
+        this.resetAutoLock();
+      }
+      return folders;
+    } catch (error) {
+      console.error('Failed to decrypt folders:', error);
+      return null;
+    }
+  }
+
+  /** The local sync journal, kept like the vault records. */
+  async storeSyncJournal(journal: Record<string, unknown>): Promise<void> {
+    this.ensureUnlocked();
+    const encrypted = encryptData(JSON.stringify(journal), this.encryptionKey!);
+    await chrome.storage.local.set({ [STORAGE_KEYS.ENCRYPTED_SYNC_JOURNAL]: encrypted });
+  }
+
+  /** Null when absent or unreadable; callers start a new journal then. */
+  async getSyncJournal(): Promise<Record<string, unknown> | null> {
+    this.ensureUnlocked();
+    try {
+      return await this.readEncrypted<Record<string, unknown>>(STORAGE_KEYS.ENCRYPTED_SYNC_JOURNAL);
+    } catch {
+      return null;
+    }
+  }
+
+  async deleteSyncJournal(): Promise<void> {
+    await chrome.storage.local.remove(STORAGE_KEYS.ENCRYPTED_SYNC_JOURNAL);
+  }
+
+  /** Seeds of extra sync chains, by chain id. They derive chain keys like the main seed. */
+  async storeChainSeeds(seeds: Record<string, string>): Promise<void> {
+    this.ensureUnlocked();
+    const encrypted = encryptData(JSON.stringify(seeds), this.encryptionKey!);
+    await chrome.storage.local.set({ [STORAGE_KEYS.ENCRYPTED_CHAIN_SEEDS]: encrypted });
+  }
+
+  /** Empty when absent; throws when present but unreadable, so a save cannot drop seeds. */
+  async getChainSeeds(): Promise<Record<string, string>> {
+    this.ensureUnlocked();
+    return (
+      (await this.readEncrypted<Record<string, string>>(STORAGE_KEYS.ENCRYPTED_CHAIN_SEEDS)) ?? {}
+    );
+  }
+
   /**
    * Change the master password
    */
@@ -601,6 +681,11 @@ export class SecureStorage {
       const syncConfig = await this.getSyncConfig();
       const passkeys = await this.getPasskeys();
       const totpEntries = await this.getTotpEntries();
+      const folders = await this.getFolders();
+      const syncJournal = await this.getSyncJournal();
+      const chainSeeds = await this.readEncrypted<Record<string, string>>(
+        STORAGE_KEYS.ENCRYPTED_CHAIN_SEEDS
+      );
 
       // Generate new salt and key
       const newSalt = randomBytes(ENCRYPTION_CONFIG.saltLength);
@@ -626,6 +711,18 @@ export class SecureStorage {
           JSON.stringify(totpEntries),
           newKey
         );
+      }
+      if (folders) {
+        batch[STORAGE_KEYS.ENCRYPTED_FOLDERS] = encryptData(JSON.stringify(folders), newKey);
+      }
+      if (syncJournal) {
+        batch[STORAGE_KEYS.ENCRYPTED_SYNC_JOURNAL] = encryptData(
+          JSON.stringify(syncJournal),
+          newKey
+        );
+      }
+      if (chainSeeds) {
+        batch[STORAGE_KEYS.ENCRYPTED_CHAIN_SEEDS] = encryptData(JSON.stringify(chainSeeds), newKey);
       }
 
       await chrome.storage.local.set(batch);
@@ -670,7 +767,12 @@ export class SecureStorage {
     await persistPlaintext({
       passkeys: (await this.readEncrypted(STORAGE_KEYS.ENCRYPTED_PASSKEYS)) || [],
       totpEntries: (await this.readEncrypted(STORAGE_KEYS.ENCRYPTED_TOTP_ENTRIES)) || [],
+      folders: await this.readEncrypted<Record<string, unknown>>(STORAGE_KEYS.ENCRYPTED_FOLDERS),
       syncConfig: syncConfig ? cleanSyncConfig(syncConfig) : null,
+      syncJournal: await this.getSyncJournal(),
+      chainSeeds: await this.readEncrypted<Record<string, string>>(
+        STORAGE_KEYS.ENCRYPTED_CHAIN_SEEDS
+      ),
     });
     await this.lock();
     await chrome.storage.local.remove([
@@ -678,6 +780,9 @@ export class SecureStorage {
       STORAGE_KEYS.ENCRYPTED_SYNC_CONFIG,
       STORAGE_KEYS.ENCRYPTED_PASSKEYS,
       STORAGE_KEYS.ENCRYPTED_TOTP_ENTRIES,
+      STORAGE_KEYS.ENCRYPTED_FOLDERS,
+      STORAGE_KEYS.ENCRYPTED_SYNC_JOURNAL,
+      STORAGE_KEYS.ENCRYPTED_CHAIN_SEEDS,
       STORAGE_KEYS.ENCRYPTION_SALT,
     ]);
     return true;
@@ -703,6 +808,9 @@ export class SecureStorage {
       STORAGE_KEYS.ENCRYPTED_SYNC_CONFIG,
       STORAGE_KEYS.ENCRYPTED_PASSKEYS,
       STORAGE_KEYS.ENCRYPTED_TOTP_ENTRIES,
+      STORAGE_KEYS.ENCRYPTED_FOLDERS,
+      STORAGE_KEYS.ENCRYPTED_SYNC_JOURNAL,
+      STORAGE_KEYS.ENCRYPTED_CHAIN_SEEDS,
       STORAGE_KEYS.ENCRYPTION_SALT,
     ]);
   }

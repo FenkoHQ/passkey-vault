@@ -59,10 +59,14 @@
           </div>
         </div>
 
+        <div id="sync-alerts" class="sync-alerts" style="display: none"></div>
+
         <!-- Tab Navigation -->
         <div class="tab-nav">
           <button class="tab-btn active" data-tab="status" data-i18n="syncStatusTab">Status</button>
           <button class="tab-btn" data-tab="devices" data-i18n="syncDevicesTab">Devices</button>
+          <button class="tab-btn" data-tab="chains" data-i18n="syncChainsTab">Chains</button>
+          <button class="tab-btn" data-tab="health" data-i18n="syncHealthTab">Health</button>
           <button class="tab-btn" data-tab="debug" data-i18n="syncDebugTab">Debug</button>
         </div>
 
@@ -229,6 +233,24 @@
             </div>
           </section>
 
+          <section id="sync-v5-section" class="sync-v5" style="display: none">
+            <h2 data-i18n="syncV5Title">Sync protocol v5</h2>
+            <p id="sync-v5-notice" class="help-text" style="display: none"></p>
+            <div id="sync-v5-bridge"></div>
+
+            <h2 data-i18n="syncApprovalTitle">Device approval</h2>
+            <div id="sync-v5-approval"></div>
+
+            <h2 data-i18n="syncV5DevicesTitle">Devices on sync v5</h2>
+            <div id="sync-v5-devices" class="devices-list"></div>
+
+            <h2 data-i18n="syncRelayKeysTitle">Relay keys</h2>
+            <p class="help-text" data-i18n="syncRelayKeysHelp">
+              For relays that only accept listed keys.
+            </p>
+            <div id="sync-v5-keys"></div>
+          </section>
+
           <section class="danger-zone">
             <h2 data-i18n="optionsDangerZone">Danger Zone</h2>
             <div class="warning-box">
@@ -241,6 +263,78 @@
 
             <button id="leave-chain-btn" class="btn btn-danger btn-full" data-i18n="syncLeaveChain">
               Leave Sync Chain
+            </button>
+          </section>
+        </div>
+
+        <!-- Chains Tab: extra chains and the collections each one carries -->
+        <div id="tab-chains" class="tab-content">
+          <section>
+            <h2 data-i18n="syncChainsTitle">Sync chains</h2>
+            <p class="help-text" data-i18n="syncChainsHelp">
+              Each chain has its own recovery phrase and devices.
+            </p>
+            <div id="chains-list" class="devices-list"></div>
+
+            <h2 data-i18n="syncCollectionsTitle">Collections</h2>
+            <p class="help-text" data-i18n="syncCollectionsHelp">
+              A collection is a top-level folder.
+            </p>
+            <div id="collections-list" class="devices-list"></div>
+
+            <h2 data-i18n="syncAddChainTitle">Add a chain</h2>
+            <form id="add-chain-form">
+              <div class="form-group">
+                <label for="chain-label" data-i18n="syncChainLabel">Name</label>
+                <input id="chain-label" name="label" type="text" maxlength="64" />
+              </div>
+              <div class="form-group">
+                <label for="chain-phrase" data-i18n="syncChainPhraseLabel">
+                  Recovery phrase, to join an existing chain
+                </label>
+                <input id="chain-phrase" name="mnemonic" type="text" autocomplete="off" />
+              </div>
+              <button
+                type="submit"
+                name="create"
+                class="btn btn-secondary btn-sm"
+                data-i18n="syncChainCreate"
+              >
+                Create new chain
+              </button>
+              <button
+                type="submit"
+                name="join"
+                class="btn btn-secondary btn-sm"
+                data-i18n="syncChainJoin"
+              >
+                Join chain
+              </button>
+            </form>
+            <div id="new-chain-phrase" class="warning-box" style="display: none"></div>
+          </section>
+        </div>
+
+        <!-- Health Tab: local only, nothing here leaves the device -->
+        <div id="tab-health" class="tab-content">
+          <section>
+            <h2 data-i18n="syncHealthRelays">Relays</h2>
+            <div id="sync-health-relays" class="devices-list"></div>
+
+            <h2 data-i18n="syncHealthDevices">Devices</h2>
+            <div id="sync-health-devices" class="devices-list"></div>
+
+            <h2 data-i18n="syncJournalTitle">Sync journal</h2>
+            <p class="help-text" data-i18n="syncJournalHelp">
+              Kept on this device only and stored like your vault.
+            </p>
+            <div id="sync-journal" class="debug-logs"></div>
+            <button
+              id="export-journal-btn"
+              class="btn btn-secondary btn-sm"
+              data-i18n="syncJournalExport"
+            >
+              Export journal
             </button>
           </section>
         </div>

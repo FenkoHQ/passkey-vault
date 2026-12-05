@@ -545,3 +545,20 @@ input[type='text'].search-input:focus {
     gap: 12px;
   }
 }
+
+/* Folders: nesting shown by indent, since inline styles are blocked by the CSP. */
+.folder-filter {
+  margin-bottom: 12px;
+}
+
+.folder-item.depth-2 {
+  margin-inline-start: 16px;
+}
+
+.folder-item.depth-3 {
+  margin-inline-start: 32px;
+}
+
+.folder-item.depth-4 {
+  margin-inline-start: 48px;
+}

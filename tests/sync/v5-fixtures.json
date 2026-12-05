@@ -1,0 +1,119 @@
+{
+  "about": "Sync v5 vectors shared by the web, Java and Swift implementations. keys: chainKey and tagKey are HKDF-SHA256 (zero salt) over root = PBKDF2-SHA256(seedHash as UTF-8, 'pkvault-sync-v5-<chainId>-root', 100000, 32 bytes), with info 'pkvault-sync-v5-chain' and 'pkvault-sync-v5-tag'; v4AesKey is the v4 key from the same seed, which no v5 key may equal. tags: tag = first 32 hex of HMAC-SHA256(tagKey, 'pksync-v5-tag|<period>'), period = floor(unix seconds / 2592000); subscribe adds the next period within 10 minutes of a boundary. device: id = first 32 hex of SHA-256('pkvault-sync-v5-device|<nostr hex>|<ML-DSA-65 public base64>|<X-Wing public base64>'), keys from the given 32-byte seeds. aad: canonical() of [version, chainId, deviceId, epoch, address]. hlc: each case merges remote into local with hlcOrder(now); symmetric cases also merge local into remote and must pick the same winner. A revision timed beyond now + 10 minutes loses to one within that bound, on either side; a deletion beyond it removes nothing, and one within it removes a record beyond it. digest: vaultDigest of the vault; any reordering of its arrays or object keys gives the same digest.",
+  "keys": {
+    "seedHash": "abababababababababababababababababababababababababababababababab",
+    "chainId": "abababababababababababababababab",
+    "chainKey": "1321dfc2a30489b85b78f468bddbb551bffc3841bc3c0cf6ca36436d40c1e12f",
+    "tagKey": "c81f2bc0e37dab0055f0aea46ac1f0039bd11f5bf16f5289193a2056f850034f",
+    "v4AesKey": "527890d68a7a8cb2d8b4ebfa60aded59f0fb2bc4d519a1c57ba20182249bc426"
+  },
+  "tags": [
+    {
+      "now": 1796428800000,
+      "period": 693,
+      "publish": "dd3a22ab4c3d91b80228fc46c61432ce",
+      "subscribe": ["dd3a22ab4c3d91b80228fc46c61432ce", "71b4546f26426ae170d6a6a5b7488db8"]
+    },
+    {
+      "now": 1798847700000,
+      "period": 693,
+      "publish": "dd3a22ab4c3d91b80228fc46c61432ce",
+      "subscribe": ["dd3a22ab4c3d91b80228fc46c61432ce", "71b4546f26426ae170d6a6a5b7488db8", "ae952154ffde3f8d434620f3c4f2a863"]
+    }
+  ],
+  "device": {
+    "secrets": {
+      "nostr": "0101010101010101010101010101010101010101010101010101010101010101",
+      "dsa": "0202020202020202020202020202020202020202020202020202020202020202",
+      "kem": "0303030303030303030303030303030303030303030303030303030303030303"
+    },
+    "id": "8c868bef90a8b9f1307022626872f02c",
+    "nostr": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
+  },
+  "aad": {
+    "input": ["5.0", "abababababababababababababababab", "8c868bef90a8b9f1307022626872f02c", 0, "pksync-v5-x-live"],
+    "canonical": "[s0035002e0030;s00610062006100620061006200610062006100620061006200610062006100620061006200610062006100620061006200610062006100620061006200610062;s00380063003800360038006200650066003900300061003800620039006600310033003000370030003200320036003200360038003700320066003000320063;d0000000000000000s0070006b00730079006e0063002d00760035002d0078002d006c006900760065;]"
+  },
+  "hlc": [
+    {
+      "name": "later clock wins",
+      "now": 10000,
+      "local": { "id": "r", "createdAt": 1, "updatedAt": 1000, "hlc": "0000000003e8-0000-aa", "name": "old" },
+      "remote": { "id": "r", "createdAt": 1, "updatedAt": 2000, "hlc": "0000000007d0-0000-bb", "name": "new" },
+      "winner": "remote",
+      "symmetric": true
+    },
+    {
+      "name": "equal wall time resolves by counter, not record content",
+      "now": 10000,
+      "local": { "id": "r", "createdAt": 1, "updatedAt": 1000, "hlc": "0000000003e8-0002-aa", "name": "a" },
+      "remote": { "id": "r", "createdAt": 1, "updatedAt": 1000, "hlc": "0000000003e8-0001-bb", "name": "z" },
+      "winner": "local",
+      "symmetric": true
+    },
+    {
+      "name": "equal wall time and counter resolve by device id",
+      "now": 10000,
+      "local": { "id": "r", "createdAt": 1, "updatedAt": 1000, "hlc": "0000000003e8-0001-aa", "name": "z" },
+      "remote": { "id": "r", "createdAt": 1, "updatedAt": 1000, "hlc": "0000000003e8-0001-bb", "name": "a" },
+      "winner": "remote",
+      "symmetric": true
+    },
+    {
+      "name": "a clock left stale by an older client falls back to updatedAt",
+      "now": 10000,
+      "local": { "id": "r", "createdAt": 1, "updatedAt": 3000, "hlc": "0000000003e8-0000-aa", "name": "edited by v4" },
+      "remote": { "id": "r", "createdAt": 1, "updatedAt": 2000, "hlc": "0000000007d0-0000-bb", "name": "v5" },
+      "winner": "local",
+      "symmetric": true
+    },
+    {
+      "name": "one side without a clock falls back to updatedAt",
+      "now": 10000,
+      "local": { "id": "r", "createdAt": 1, "updatedAt": 2500, "name": "v4" },
+      "remote": { "id": "r", "createdAt": 1, "updatedAt": 2000, "hlc": "0000000007d0-0000-bb", "name": "v5" },
+      "winner": "local",
+      "symmetric": true
+    },
+    {
+      "name": "remote within the skew bound wins",
+      "now": 10000,
+      "local": { "id": "r", "createdAt": 1, "updatedAt": 9000, "hlc": "000000002328-0000-aa", "name": "local" },
+      "remote": { "id": "r", "createdAt": 1, "updatedAt": 310000, "hlc": "00000004baf0-0000-bb", "name": "ahead 5 min" },
+      "winner": "remote",
+      "symmetric": true
+    },
+    {
+      "name": "remote beyond the skew bound cannot win",
+      "now": 10000,
+      "local": { "id": "r", "createdAt": 1, "updatedAt": 9000, "hlc": "000000002328-0000-aa", "name": "local" },
+      "remote": { "id": "r", "createdAt": 1, "updatedAt": 670000, "hlc": "0000000a3930-0000-bb", "name": "ahead 11 min" },
+      "winner": "local",
+      "symmetric": true
+    }
+  ],
+  "digest": {
+    "vault": {
+      "passkeys": [
+        { "id": "p2", "createdAt": 2, "updatedAt": 5, "rpId": "b.example", "counter": 9, "syncSource": "x" },
+        { "id": "p1", "createdAt": 1, "updatedAt": 4, "rpId": "a.example", "hlc": "000000000004-0000-aa" }
+      ],
+      "totpEntries": [{ "id": "t1", "createdAt": 3, "updatedAt": 3, "issuer": "Example" }],
+      "deletions": [
+        { "kind": "totp", "id": "t0", "deletedAt": 7 },
+        { "kind": "passkey", "id": "p0", "deletedAt": 6 }
+      ],
+      "folders": {
+        "folders": [
+          { "id": "f2", "name": "Sub", "parentId": "f1", "createdAt": 2, "updatedAt": 2 },
+          { "id": "f1", "name": "Work", "parentId": null, "createdAt": 1, "updatedAt": 1 }
+        ],
+        "memberships": [
+          { "recordKind": "totp", "recordId": "t1", "folderId": "f2", "updatedAt": 3 },
+          { "recordKind": "passkey", "recordId": "p1", "folderId": "f1", "updatedAt": 2 }
+        ]
+      }
+    },
+    "digest": "a2588f995f6566e3fd578f64f63852d32b4883589974e70cda0c4966a9d0d710"
+  }
+}

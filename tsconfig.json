@@ -24,7 +24,9 @@
     "src/ui/passkey-ui.ts",
     "src/ui/emergency-ui.ts",
     "src/ui/popup.ts",
-    "src/ui/import.ts"
+    "src/ui/import.ts",
+    "src/sync/sync-v5.ts",
+    "src/sync/hlc.ts"
   ],
   "exclude": ["node_modules", "dist", "tests"]
 }

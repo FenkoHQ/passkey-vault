@@ -1,8 +1,10 @@
 import { pbkdf2 } from '@noble/hashes/pbkdf2';
 import { sha256 } from '@noble/hashes/sha256';
+import { sha512 } from '@noble/hashes/sha512';
 import { gcm } from '@noble/ciphers/aes';
 import { randomBytes } from '@noble/hashes/utils';
 import { uint8ArrayToBase64 } from '../utils/base64';
+import { DEFAULT_BACKUP_KDF, supportedKdf, type BackupKdf } from '../porting/backup-format';
 
 /**
  * Encryption utilities for Fenko Vault
@@ -14,6 +16,7 @@ export interface EncryptionResult {
   iv: string; // Base64 encoded initialization vector
   salt: string; // Base64 encoded salt
   algorithm: string;
+  kdf?: BackupKdf; // Set by encryptWithPassword, recorded in the backup envelope
 }
 
 export interface EncryptionKey {
@@ -26,20 +29,29 @@ const ENCRYPTION_CONFIG = {
   keyLength: 32, // 256 bits
   ivLength: 12, // 96 bits for GCM
   saltLength: 32, // 256 bits
-  iterations: 100000, // PBKDF2 iterations
   tagLength: 16, // 128 bits authentication tag
 } as const;
 
 /**
- * Derives encryption key from password using PBKDF2
+ * Derives encryption key from password using PBKDF2. A backup records its
+ * KDF parameters; decryption derives with those, not with today's defaults.
  */
-export async function deriveKey(password: string, salt?: Uint8Array): Promise<EncryptionKey> {
+export async function deriveKey(
+  password: string,
+  salt?: Uint8Array,
+  kdf: BackupKdf = DEFAULT_BACKUP_KDF
+): Promise<EncryptionKey> {
   const keySalt = salt || randomBytes(ENCRYPTION_CONFIG.saltLength);
 
-  const key = pbkdf2(sha256, new TextEncoder().encode(password), keySalt, {
-    c: ENCRYPTION_CONFIG.iterations,
-    dkLen: ENCRYPTION_CONFIG.keyLength,
-  });
+  const key = pbkdf2(
+    kdf.hash === 'SHA-512' ? sha512 : sha256,
+    new TextEncoder().encode(password),
+    keySalt,
+    {
+      c: kdf.iterations,
+      dkLen: ENCRYPTION_CONFIG.keyLength,
+    }
+  );
 
   return {
     key: new Uint8Array(key),
@@ -104,6 +116,7 @@ export async function encryptWithPassword(
 
   const result = await encrypt(data, key, iv);
   result.salt = uint8ArrayToBase64(salt);
+  result.kdf = DEFAULT_BACKUP_KDF;
 
   // Securely clear the key from memory
   key.fill(0);
@@ -118,16 +131,22 @@ export async function decryptWithPassword(
   encryptedData: string,
   iv: string,
   salt: string,
-  password: string
+  password: string,
+  kdf: unknown = DEFAULT_BACKUP_KDF
 ): Promise<string> {
   try {
+    const params = supportedKdf(kdf);
+    if (!params) {
+      throw new Error('Unsupported key derivation parameters');
+    }
     const { key } = await deriveKey(
       password,
       new Uint8Array(
         atob(salt)
           .split('')
           .map((char) => char.charCodeAt(0))
-      )
+      ),
+      params
     );
 
     const initVector = new Uint8Array(

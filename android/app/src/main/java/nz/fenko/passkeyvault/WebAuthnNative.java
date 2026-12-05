@@ -15,6 +15,7 @@ import java.security.Signature;
 import java.security.interfaces.ECPublicKey;
 import java.security.spec.ECGenParameterSpec;
 import java.security.spec.PKCS8EncodedKeySpec;
+import java.util.Arrays;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -28,6 +29,8 @@ final class WebAuthnNative {
     static final String KEY_SUBTYPE = "androidx.credentials.BUNDLE_KEY_SUBTYPE";
 
     private static final SecureRandom RANDOM = new SecureRandom();
+    // COSE algorithm id recorded on new passkeys; records without one are ES256.
+    private static final int COSE_ES256 = -7;
     // Fenko Vault AAGUID d2717a32-9851-48a8-9961-b264c97a411a — must stay
     // byte-identical to the web (cbor.ts) and iOS (WebAuthn.swift) values.
     // See docs/aaguid/README.md.
@@ -82,6 +85,7 @@ final class WebAuthnNative {
         record.backupState = false;
         record.backupSource = "created";
         record.source = new JSONObject();
+        record.source.put("algorithm", COSE_ES256);
         return record;
     }
 
@@ -144,6 +148,9 @@ final class WebAuthnNative {
             String origin,
             byte[] callerClientDataHash,
             boolean userVerified) throws Exception {
+        if (!passkey.isSignable()) {
+            throw new IllegalArgumentException("Passkey key type not supported here");
+        }
         String challenge = ProviderVaultStore.challengeFromRequestJson(requestJson);
         passkey.counter += 1;
 
@@ -156,16 +163,12 @@ final class WebAuthnNative {
         signedBytes.write(authData);
         signedBytes.write(clientDataHash);
 
-        PrivateKey privateKey = privateKey(passkey.privateKey);
-        Signature signature = Signature.getInstance("SHA256withECDSA");
-        signature.initSign(privateKey);
-        signature.update(signedBytes.toByteArray());
-        byte[] signatureDer = signature.sign();
+        byte[] signature = sign(passkey, signedBytes.toByteArray());
 
         JSONObject response = new JSONObject();
         response.put("clientDataJSON", base64Url(clientData));
         response.put("authenticatorData", base64Url(authData));
-        response.put("signature", base64Url(signatureDer));
+        response.put("signature", base64Url(signature));
         if (passkey.userId == null || passkey.userId.length() == 0) {
             response.put("userHandle", JSONObject.NULL);
         } else {
@@ -187,6 +190,28 @@ final class WebAuthnNative {
             throw new IllegalArgumentException("Credential request has no verified origin");
         }
         return origin;
+    }
+
+    /**
+     * Sign with the passkey's own key type, as WebAuthn carries it: ES256 as
+     * DER ECDSA-Sig-Value over PKCS#8; ML-DSA as the FIPS 204 signature over
+     * the 32-byte seed the extension stores (see MlDsa).
+     */
+    private static byte[] sign(ProviderVaultStore.PasskeyRecord passkey, byte[] message) throws Exception {
+        int algorithm = passkey.algorithm();
+        if (MlDsa.isMlDsa(algorithm)) {
+            byte[] seed = Base64.decode(passkey.privateKey, Base64.DEFAULT);
+            try {
+                return MlDsa.sign(algorithm, seed, message);
+            } finally {
+                Arrays.fill(seed, (byte) 0);
+            }
+        }
+
+        Signature signature = Signature.getInstance("SHA256withECDSA");
+        signature.initSign(privateKey(passkey.privateKey));
+        signature.update(message);
+        return signature.sign();
     }
 
     private static PrivateKey privateKey(String privateKeyB64) throws Exception {

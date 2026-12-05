@@ -1,17 +1,48 @@
 import { ChunkCollector, Delivery, splitMessage, MAX_EVENT_BYTES } from './transport';
-import {
-  NOSTR_EVENT_KIND,
-  SYNC_BUNDLE_VERSION,
-  SYNC_KEY_PREFIX,
-  SYNC_EVENT_PREFIX,
-  SYNC_SEND_INTERVAL_MS,
-  SYNC_LOOKBACK_SECONDS,
-} from './protocol';
-import * as secp256k1 from '@noble/secp256k1';
-import { sha256 } from '@noble/hashes/sha256';
-import { bytesToHex, hexToBytes } from '@noble/hashes/utils';
+import { SYNC_SEND_INTERVAL_MS } from './protocol';
 import { logger } from '../utils/logger';
-import { type SyncDeletion } from './merge';
+import { type RecordOrder, type SyncDeletion } from './merge';
+import { type FolderState } from './folders';
+import { ChainRole } from './chains';
+import {
+  SyncSessionV5,
+  isEventV5,
+  type SessionHostV5,
+  type SyncAction,
+  type VaultContentsV5,
+} from './sync-session';
+import { RelayState, SyncMonitor, snapshotCounts, type MonitorReport } from './sync-monitor';
+import {
+  ChainOrigin,
+  bridgePasskeys,
+  canWriteOver,
+  createSyncState,
+  readSyncState,
+  syncStateKey,
+  type SyncOverview,
+  type SyncStateV5,
+} from './sync-state';
+import {
+  buildSyncMessage,
+  chainFilters,
+  deriveSyncKeys,
+  dispatchMessage,
+  openBundle,
+  openMessage,
+  readSyncEvent,
+  sealBundle,
+  sealMessage,
+  signSyncEvent,
+  verifySyncEvent,
+  wipeFramesV4,
+  type EncryptedPasskeyBundle,
+  type NostrEvent,
+  type SyncMessage,
+  type SyncMessagePayload,
+  type SyncKeys,
+} from './sync-core';
+
+export type { EncryptedPasskeyBundle, NostrEvent, SyncMessage, SyncMessagePayload };
 
 const RECONNECT_DELAY = 5000;
 const MAX_RECONNECT_DELAY = 60000;
@@ -19,6 +50,8 @@ const HEARTBEAT_INTERVAL = 300000; // 5 minutes - relays rate limit aggressively
 const SYNC_DEVICES_KEY = 'sync_devices';
 const MAX_DEBUG_LOGS = 200;
 const MAX_PROCESSED_EVENTS = 1000; // Track last N event IDs for replay protection
+// A relay that is open but has not ended its stored v5 events by then stops holding up settling.
+const SETTLE_WAIT_MS = 15000;
 
 // Fenko-operated relay first (restricted egress environments can whitelist it),
 // public relays for redundancy. Events are published to ALL relays and
@@ -49,19 +82,9 @@ export interface SyncPasskey {
   createdAt: number;
   counter: number;
   prfKey?: string;
+  algorithm?: number; // COSE id; absent means ES256
   syncSource?: string;
   syncTimestamp?: number;
-}
-
-// Nostr event structure (NIP-01)
-export interface NostrEvent {
-  id: string;
-  pubkey: string;
-  created_at: number;
-  kind: number;
-  tags: string[][];
-  content: string;
-  sig: string;
 }
 
 // Sync chain device info
@@ -113,8 +136,19 @@ export interface SyncVaultAdapter {
     passkeys: SyncPasskey[],
     totpEntries: SyncTotpEntry[],
     sourceDeviceId: string,
-    deletions?: SyncDeletion[]
+    deletions?: SyncDeletion[],
+    order?: RecordOrder
   ): Promise<void>;
+  /** Folders never travel in a v4 bundle; these are for the v5 protocol. */
+  getFolders?(): Promise<FolderState>;
+  mergeFolders?(remote: FolderState): Promise<void>;
+  /** The local sync journal, stored like vault records. */
+  loadJournal?(): Promise<unknown>;
+  saveJournal?(record: object): Promise<void>;
+  /** The v5 snapshot this chain carries; without it, the whole vault. */
+  contents?(): Promise<VaultContentsV5>;
+  /** Merge a v5 snapshot from this chain; without it, mergeRemote and mergeFolders. */
+  mergeContents?(remote: VaultContentsV5, from: string, order: RecordOrder): Promise<void>;
 }
 
 // Per-relay state exposed in debug info
@@ -146,47 +180,47 @@ export interface DebugLogEntry {
   data?: Record<string, unknown>;
 }
 
-export interface SyncMessage {
-  type: 'announce' | 'request' | 'response' | 'update' | 'device_info';
-  chainId: string;
-  deviceId: string;
-  deviceName?: string;
-  deviceType?: string;
-  timestamp: number;
-  payload: SyncMessagePayload;
-  // Add sequence number for ordering
-  sequence?: number;
-}
-
-// Payload types for different message types
-export interface SyncMessagePayload {
-  action?: string;
-  requestId?: string;
-  bundle?: EncryptedPasskeyBundle;
-}
-
-export interface EncryptedPasskeyBundle {
-  version: string;
-  deviceId: string;
-  timestamp: number;
-  nonce: string;
-  ciphertext: string;
-  // SECURITY FIX: Removed passkeyIds from outside encrypted payload
-  // passkeyIds are now only inside the encrypted ciphertext
-  passkeyCount: number; // Only expose count, not IDs
-  totpCount: number; // TOTP entry count (also only inside ciphertext)
-}
-
 // One WebSocket per relay, each with its own subscription and reconnect loop
 interface RelayConnection {
   url: string;
   ws: WebSocket | null;
   subId: string | null;
+  v5SubId?: string | null;
+  /** Delivered its stored v5 events, or failed: it no longer holds up settling. */
+  v5Ready?: boolean;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
   reconnectDelay: number;
 }
 
+/** Signed v5 frames waiting in the send queue beside v4 messages. */
+interface QueuedFrames {
+  type: string;
+  frames: NostrEvent[];
+  onAcked?: () => Promise<void>;
+}
+
+type Outgoing = SyncMessage | QueuedFrames;
+
+function isFrames(item: Outgoing): item is QueuedFrames {
+  return 'frames' in item;
+}
+
+const NEWER_STATE_ERROR =
+  'Sync settings were saved by a newer version of Fenko Vault. Update this one to use sync v5.';
+
+// Store refuses to write over a record from a newer build.
+async function saveSyncState(key: string, state: SyncStateV5): Promise<void> {
+  const current = (await chrome.storage.local.get(key))[key];
+  if (!canWriteOver(current)) {
+    throw new Error(NEWER_STATE_ERROR);
+  }
+  await chrome.storage.local.set({ [key]: state });
+}
+
 export class SyncService {
+  /** The default chain runs the v4 bridge and keeps the original state key; an extra chain does neither. */
+  constructor(private readonly role = ChainRole.Default) {}
+
   private relayConnections: RelayConnection[] = [];
   private chainId: string | null = null;
   private deviceId: string | null = null;
@@ -205,10 +239,10 @@ export class SyncService {
   private pendingInit: { key: string; promise: Promise<void> } | null = null;
   private debugLogs: DebugLogEntry[] = [];
   private lastBroadcastTime = 0;
-  private pendingMessages = new Map<string, SyncMessage>();
+  private pendingMessages = new Map<string, Outgoing>();
   private broadcastTimer: ReturnType<typeof setTimeout> | null = null;
   private sending = false;
-  private deliveries = new Map<string, { msg: SyncMessage; batch: Delivery<NostrEvent> }>();
+  private deliveries = new Map<string, { msg: Outgoing; batch: Delivery<NostrEvent> }>();
   private chunks = new ChunkCollector();
   private preparing = Promise.resolve();
   private lastError = '';
@@ -217,6 +251,11 @@ export class SyncService {
   private processedEventIds = new Set<string>(); // SECURITY FIX: Replay protection
   private messageSequence = 0; // SECURITY FIX: Sequence numbers for ordering
   private vaultAdapter: SyncVaultAdapter | null = null;
+  // Sync v5; null before initialization, or when a newer build owns the stored state.
+  private session: SyncSessionV5 | null = null;
+  private v5Filters = '';
+  // Local relay health and sync journal; null while sync is not initialized.
+  private monitor: SyncMonitor | null = null;
 
   private log(
     level: DebugLogEntry['level'],
@@ -381,7 +420,7 @@ export class SyncService {
       this.chainId === chainId &&
       this.deviceId === deviceId &&
       this.seedHash === seedHash &&
-      this.encryptionKey &&
+      (this.encryptionKey || this.session) &&
       this.relayConnections.length > 0
     ) {
       this.log('info', 'init', 'Reconnecting existing relay connections');
@@ -409,12 +448,31 @@ export class SyncService {
       deviceName: this.deviceName,
     });
 
-    await this.deriveKeys(seedHash);
+    this.closeSession();
+    this.monitor = await this.openMonitor(chainId);
+    const session = await this.openSession(chainId, seedHash);
+    if (generation !== this.initGeneration) {
+      session?.close();
+      return;
+    }
+    this.session = session;
+
+    // v4 runs only as the bridge for chains older than v5, or when this
+    // build cannot run v5 on the stored state. A bridge that ended with its
+    // v4 snapshots still on relays needs the keys once more to replace them.
+    // Extra chains never run v4.
+    const v4 = !session || session.bridging || session.needsWipe;
+    if (this.role === ChainRole.Default && v4) {
+      await this.deriveKeys(seedHash);
+    }
     if (generation !== this.initGeneration) {
       // Disconnected (or re-initialized) while deriving. A newer run derives
       // its own keys after this one, so never leave these in memory.
       this.wipeKeys();
       return;
+    }
+    if (session && !session.bridging) {
+      await this.stopBridge();
     }
     this.log('info', 'crypto', 'Derived encryption and signing keys');
 
@@ -423,6 +481,279 @@ export class SyncService {
     await this.connectAll(relayUrls);
 
     this.log('info', 'init', 'Initialized for chain', { chainId: chainId.substring(0, 8) + '...' });
+  }
+
+  /**
+   * Open v5 for this chain. A device updated from an older build migrates
+   * here: its sync config stays as it is, device keys are generated once,
+   * and the v4 bridge starts on. A record saved by a newer build is left
+   * untouched, and this device keeps to v4 as older builds do.
+   */
+  private async openSession(chainId: string, seedHash: string): Promise<SyncSessionV5 | null> {
+    const key = this.stateKey(chainId);
+    const raw = (await chrome.storage.local.get(key))[key];
+    const stored = readSyncState(raw, chainId);
+    if (stored.kind === 'newer') {
+      this.lastError = NEWER_STATE_ERROR;
+      this.log('warn', 'v5', 'Stored sync state is from a newer build', { schema: stored.schema });
+      return null;
+    }
+
+    // A missing record on an extra chain starts without the v4 bridge.
+    const origin = this.role === ChainRole.Default ? ChainOrigin.Existing : ChainOrigin.Created;
+    const state =
+      stored.kind === 'ready' ? stored.state : await createSyncState(seedHash, chainId, origin);
+    const session = await SyncSessionV5.open(
+      this.sessionHost(),
+      seedHash,
+      state,
+      this.deviceName || undefined,
+      this.getDeviceType()
+    );
+    await session.checkBridge(await this.knownV4Devices());
+    this.log('info', 'v5', 'Sync v5 ready', { bridge: session.bridging });
+    return session;
+  }
+
+  // A journal that cannot be read (a vault locked meanwhile) starts afresh in memory.
+  private async openMonitor(chainId: string): Promise<SyncMonitor> {
+    const adapter = this.vaultAdapter;
+    const raw = await Promise.resolve(adapter?.loadJournal?.()).catch(() => null);
+    return SyncMonitor.load(raw, chainId, {
+      save: (record) => adapter?.saveJournal?.(record),
+    });
+  }
+
+  private closeSession(): void {
+    this.session?.close();
+    this.session = null;
+    this.v5Filters = '';
+  }
+
+  private stateKey(chainId: string): string {
+    return syncStateKey(this.role === ChainRole.Default ? undefined : chainId);
+  }
+
+  // Other devices this one has heard on v4, by v4 device id. None on an extra chain.
+  private async knownV4Devices(): Promise<string[]> {
+    if (this.role !== ChainRole.Default) {
+      return [];
+    }
+    const chain = (await chrome.storage.local.get(SYNC_DEVICES_KEY))[SYNC_DEVICES_KEY];
+    const devices: SyncDevice[] = Array.isArray(chain?.devices) ? chain.devices : [];
+    return devices
+      .filter((device) => device.id !== this.deviceId && !device.isThisDevice)
+      .map((device) => device.id);
+  }
+
+  private sessionHost(): SessionHostV5 {
+    const stateKey = this.stateKey(this.chainId!);
+    return {
+      snapshot: async () => {
+        if (this.vaultAdapter?.contents) {
+          return this.vaultAdapter.contents();
+        }
+        const { passkeys, totpEntries, deletions } = await this.vaultSnapshot();
+        const folders = (await this.vaultAdapter?.getFolders?.()) ?? {
+          folders: [],
+          memberships: [],
+        };
+        return { passkeys, totpEntries, deletions: deletions || [], folders };
+      },
+      merge: async (remote, from, order) => {
+        if (!this.vaultAdapter) throw new Error('Sync vault adapter is not configured');
+        if (this.vaultAdapter.mergeContents) {
+          return this.vaultAdapter.mergeContents(remote, from, order);
+        }
+        await this.vaultAdapter.mergeRemote(
+          remote.passkeys as SyncPasskey[],
+          remote.totpEntries as SyncTotpEntry[],
+          from,
+          remote.deletions,
+          order
+        );
+        await this.vaultAdapter.mergeFolders?.(remote.folders);
+      },
+      save: (state) => saveSyncState(stateKey, state),
+      send: (key, frames, published) => {
+        const onPublished = this.vaultAdapter?.onPublished;
+        const monitor = this.monitor;
+        const onAcked = published
+          ? async () => {
+              monitor?.published(snapshotCounts(published));
+              await onPublished?.({
+                passkeys: published.passkeys as SyncPasskey[],
+                totpEntries: published.totpEntries as SyncTotpEntry[],
+                deletions: published.deletions,
+              });
+            }
+          : undefined;
+        return this.queueFrames({ type: key, frames, onAcked });
+      },
+      bridgeEnded: () => this.stopBridge(),
+      log: (message, data) => this.log('info', 'v5', message, data),
+      note: (note) => this.monitor?.note(note),
+    };
+  }
+
+  /**
+   * The v4 bridge ended: close v4 subscriptions, drop queued v4 messages,
+   * replace this device's retained v4 snapshots, then drop the v4 keys.
+   */
+  private async stopBridge(): Promise<void> {
+    for (const conn of this.relayConnections) {
+      if (conn.subId && conn.ws?.readyState === WebSocket.OPEN) {
+        try {
+          conn.ws.send(JSON.stringify(['CLOSE', conn.subId]));
+        } catch {
+          // The socket is closing anyway
+        }
+      }
+      conn.subId = null;
+    }
+    for (const [key, item] of [...this.pendingMessages]) {
+      if (!isFrames(item)) {
+        this.pendingMessages.delete(key);
+        this.deliveries.delete(key);
+      }
+    }
+    const keys =
+      this.nostrPrivateKey && this.nostrPublicKey && this.encryptionKey
+        ? {
+            nostrPrivateKey: this.nostrPrivateKey,
+            nostrPublicKey: this.nostrPublicKey,
+            encryptionKey: this.encryptionKey,
+          }
+        : null;
+    this.nostrPrivateKey = null;
+    this.nostrPublicKey = null;
+    this.encryptionKey = null;
+    if (!keys) {
+      return;
+    }
+    try {
+      await this.wipeV4(keys);
+    } catch (error) {
+      this.log('error', 'v5', 'Could not replace v4 snapshots', { error: String(error) });
+    } finally {
+      keys.nostrPrivateKey.fill(0);
+    }
+  }
+
+  // Retained v4 snapshots hold the vault under keys anyone with the seed derives.
+  private async wipeV4(keys: SyncKeys): Promise<void> {
+    const session = this.session;
+    if (!session?.needsWipe) {
+      return;
+    }
+    const { passkeys, totpEntries, deletions = [] } = await this.vaultSnapshot();
+    const contents = { passkeys, totpEntries, deletions };
+    const frames = await wipeFramesV4(keys, this.chainId!, this.deviceId!, contents);
+    await this.queueFrames({ type: 'v4-wipe', frames, onAcked: () => session.markWiped() });
+  }
+
+  // v4 runs once v5 has settled, which decides whether the bridge stays.
+  private v4Live(): boolean {
+    if (!this.encryptionKey) {
+      return false;
+    }
+    return !this.session || (this.session.settled && this.session.bridging);
+  }
+
+  /**
+   * Settle v5 once every relay has delivered its stored events or failed, so
+   * a roster held by a slower relay is read before the vault goes out. Then
+   * start the v4 bridge, if it runs.
+   */
+  private async settleV5(): Promise<void> {
+    const session = this.session;
+    if (!session || session.settled) {
+      return;
+    }
+    if (!this.relayConnections.every((conn) => conn.v5Ready)) {
+      return;
+    }
+    await session.settle();
+    if (!this.v4Live()) {
+      return;
+    }
+    for (const conn of this.openConnections()) {
+      this.subscribeToChain(conn);
+      void this.sendToRelay(conn, this.buildAnnounceMessage());
+    }
+    await this.refreshSnapshot();
+    await this.requestV4();
+  }
+
+  // A relay stopped holding up settling; serialized with incoming messages.
+  private relayReady(conn: RelayConnection): void {
+    conn.v5Ready = true;
+    this.incoming = this.incoming
+      .then(() => this.settleV5())
+      .catch((error) => this.log('error', 'v5', String(error)));
+  }
+
+  private subscribeV5(conn: RelayConnection): void {
+    if (!conn.ws || !this.session) return;
+    const filters = this.session.filters();
+    this.v5Filters = JSON.stringify(filters);
+    // Unlike the v4 id, this one says nothing about the chain.
+    conn.v5SubId = conn.v5SubId || `v5_${crypto.randomUUID().slice(0, 8)}`;
+    conn.ws.send(JSON.stringify(['REQ', conn.v5SubId, ...filters]));
+  }
+
+  // Heartbeat upkeep: bridge expiry, tag rotation, retained events, digest.
+  private async upkeepV5(): Promise<void> {
+    const session = this.session;
+    if (!session) return;
+    if (session.bridging) {
+      await session.checkBridge(await this.knownV4Devices());
+    }
+    if (JSON.stringify(session.filters()) !== this.v5Filters) {
+      for (const conn of this.openConnections()) {
+        this.subscribeV5(conn);
+      }
+    }
+    await session.tick();
+  }
+
+  private async queueFrames(item: QueuedFrames): Promise<void> {
+    // Serialized with v4 preparation so an older snapshot cannot land last.
+    const task = this.preparing.then(() => {
+      this.pendingMessages.set(item.type, item);
+      this.deliveries.delete(item.type);
+    });
+    this.preparing = task.catch(() => {});
+    await task;
+    await this.flushBroadcast();
+  }
+
+  /** Relay health, peers, alerts and journal; null while sync is not initialized. */
+  syncMonitor(): MonitorReport | null {
+    return this.monitor?.report() ?? null;
+  }
+
+  /** Clear the new-device alerts. Returns false while sync is not initialized. */
+  dismissSyncAlerts(): boolean {
+    this.monitor?.dismiss();
+    return this.monitor !== null;
+  }
+
+  /** Sync v5 settings for the UI; null while v5 is not running here. */
+  syncOverview(
+    known: string[],
+    localDigest: string | null
+  ): (SyncOverview & { v4RelayKey: string | null }) | null {
+    if (!this.session) return null;
+    return { ...this.session.overview(known, localDigest), v4RelayKey: this.nostrPublicKey };
+  }
+
+  async applySyncAction(action: SyncAction, deviceId = ''): Promise<void> {
+    const session = this.session;
+    if (!session) {
+      throw new Error('Sync is not running. Unlock the vault and connect first.');
+    }
+    return session.act(action, deviceId);
   }
 
   private async vaultSnapshot(): Promise<{
@@ -435,56 +766,10 @@ export class SyncService {
   }
 
   private async deriveKeys(seedHash: string): Promise<void> {
-    const encoder = new TextEncoder();
-    const keyMaterial = await crypto.subtle.importKey(
-      'raw',
-      encoder.encode(seedHash),
-      'PBKDF2',
-      false,
-      ['deriveKey', 'deriveBits']
-    );
-
-    // The PBKDF2 salt MUST be deterministic from the shared chain so that every
-    // device holding the mnemonic derives the SAME encryption/signing keys.
-    // A previous "random salt per device" attempt broke this: the salt was
-    // generated independently on each device and never transmitted, so peers
-    // derived different keys and could never decrypt each other's events.
-    // Different chains still get different keys because chainId derives from the
-    // seed. (Per-chain, not per-device — that is the whole point of sync.)
-    const encryptionSalt = encoder.encode(`${SYNC_KEY_PREFIX}-${this.chainId}-enc`);
-    const nostrSalt = encoder.encode(`${SYNC_KEY_PREFIX}-${this.chainId}-nostr`);
-
-    // Derive AES encryption key for message encryption
-    this.encryptionKey = await crypto.subtle.deriveKey(
-      {
-        name: 'PBKDF2',
-        salt: encryptionSalt,
-        iterations: 100000,
-        hash: 'SHA-256',
-      },
-      keyMaterial,
-      { name: 'AES-GCM', length: 256 },
-      false,
-      ['encrypt', 'decrypt']
-    );
-
-    // Derive secp256k1 private key for Nostr signing
-    const nostrKeyBits = await crypto.subtle.deriveBits(
-      {
-        name: 'PBKDF2',
-        salt: nostrSalt,
-        iterations: 100000,
-        hash: 'SHA-256',
-      },
-      keyMaterial,
-      256
-    );
-
-    this.nostrPrivateKey = new Uint8Array(nostrKeyBits);
-
-    // Use schnorr.getPublicKey for x-only pubkey (32 bytes, required by Nostr/BIP340)
-    const xOnlyPubKey = secp256k1.schnorr.getPublicKey(this.nostrPrivateKey);
-    this.nostrPublicKey = bytesToHex(xOnlyPubKey);
+    const keys = await deriveSyncKeys(seedHash, this.chainId!);
+    this.encryptionKey = keys.encryptionKey;
+    this.nostrPrivateKey = keys.nostrPrivateKey;
+    this.nostrPublicKey = keys.nostrPublicKey;
 
     this.log('info', 'crypto', 'Derived Nostr keypair', {
       pubkeyPrefix: this.nostrPublicKey.substring(0, 8) + '...',
@@ -580,19 +865,34 @@ export class SyncService {
         relay: conn.url,
         error: errorMessage,
       });
+      this.monitor?.relayState(conn.url, RelayState.Closed);
+      this.relayReady(conn);
       this.scheduleRelayReconnect(conn);
       return;
     }
     conn.ws = ws;
+    this.monitor?.relayState(conn.url, RelayState.Connecting);
 
     ws.onopen = () => {
       clearTimeout(timeoutId);
       if (conn.ws !== ws) return; // Closed by disconnect or re-initialization
       this.log('info', 'ws', 'WebSocket connected', { relay: conn.url });
+      this.monitor?.relayState(conn.url, RelayState.Open);
       conn.reconnectDelay = RECONNECT_DELAY;
       this.isConnected = true;
-      this.subscribeToChain(conn);
-      void this.sendToRelay(conn, this.buildAnnounceMessage());
+      if (this.v4Live()) {
+        this.subscribeToChain(conn);
+        void this.sendToRelay(conn, this.buildAnnounceMessage());
+      }
+      this.subscribeV5(conn);
+      if (!conn.v5Ready) {
+        setTimeout(() => {
+          if (conn.ws === ws && !conn.v5Ready) {
+            this.relayReady(conn);
+          }
+        }, SETTLE_WAIT_MS);
+      }
+      void this.session?.start().catch((error) => this.log('error', 'v5', String(error)));
       void this.refreshSnapshot().catch((error) => this.log('error', 'sync', String(error)));
       void this.requestSync();
       this.scheduleBroadcast();
@@ -613,7 +913,11 @@ export class SyncService {
       clearTimeout(timeoutId);
       if (conn.ws !== ws) return; // A newer socket replaced this one
       conn.ws = null;
+      this.monitor?.relayState(conn.url, RelayState.Closed);
       this.isConnected = this.openConnections().length > 0;
+      if (!conn.v5Ready) {
+        this.relayReady(conn);
+      }
       this.log('warn', 'ws', 'WebSocket disconnected', {
         relay: conn.url,
         code: event.code,
@@ -639,7 +943,10 @@ export class SyncService {
     this.heartbeatTimer = setInterval(() => {
       if (this.openConnections().length > 0) {
         this.log('debug', 'heartbeat', 'Sending presence announcement');
-        void this.announcePresence();
+        if (this.v4Live()) {
+          void this.announcePresence();
+        }
+        void this.upkeepV5().catch((error) => this.log('error', 'v5', String(error)));
         void this.refreshSnapshot().catch((error) => this.log('error', 'sync', String(error)));
         void this.requestSync();
       }
@@ -672,20 +979,10 @@ export class SyncService {
 
     conn.subId = `pk_${this.chainId.substring(0, 8)}_${Date.now()}`;
 
-    const filter = {
-      kinds: [NOSTR_EVENT_KIND],
-      '#d': [`${SYNC_EVENT_PREFIX}-${this.chainId}`],
-      since: Math.floor(Date.now() / 1000) - SYNC_LOOKBACK_SECONDS,
-      limit: 50,
-    };
-
-    // Retain one snapshot per device, independent of transient announcements.
-    const snapshots = {
-      kinds: [NOSTR_EVENT_KIND],
-      authors: [this.nostrPublicKey],
-      '#h': [this.chainId],
-    };
-    const subscribeMsg = JSON.stringify(['REQ', conn.subId, filter, snapshots]);
+    // Recent chain traffic, plus one retained snapshot per device.
+    const filters = chainFilters(this.chainId, this.nostrPublicKey!);
+    const filter = filters[0];
+    const subscribeMsg = JSON.stringify(['REQ', conn.subId, ...filters]);
 
     conn.ws.send(subscribeMsg);
     this.log('info', 'nostr', 'Subscribed to chain events', {
@@ -697,18 +994,19 @@ export class SyncService {
   }
 
   private buildAnnounceMessage(): SyncMessage {
-    return {
-      type: 'announce',
+    return this.buildMessage('announce', { action: 'online' });
+  }
+
+  private buildMessage(type: SyncMessage['type'], payload: SyncMessagePayload): SyncMessage {
+    const sender = {
       chainId: this.chainId!,
       deviceId: this.deviceId!,
       deviceName: this.deviceName || undefined,
       deviceType: this.getDeviceType(),
-      timestamp: Date.now(),
-      sequence: ++this.messageSequence,
-      payload: {
-        action: 'online',
-      },
     };
+    const msg = buildSyncMessage(sender, type, payload, ++this.messageSequence);
+    // Tells bridge peers this device runs v5, so their bridge can end.
+    return this.session ? { ...msg, v5: true } : msg;
   }
 
   private async announcePresence(): Promise<void> {
@@ -728,6 +1026,7 @@ export class SyncService {
       const encrypted = await this.encryptMessage(msg);
       const event = await this.createNostrEvent(encrypted);
       conn.ws.send(JSON.stringify(['EVENT', event]));
+      this.monitor?.relaySent(conn.url, event.id);
       this.log('debug', 'nostr', 'Sent event to relay', {
         relay: conn.url,
         eventId: event.id?.substring(0, 8),
@@ -759,9 +1058,18 @@ export class SyncService {
 
       if (msgType === 'EVENT' && parsed[2]) {
         const event = parsed[2];
+        if (this.session && isEventV5(event)) {
+          for (const request of await this.session.receive(event)) {
+            conn.ws?.send(request);
+          }
+          return;
+        }
+        if (!this.v4Live()) {
+          return; // The v4 bridge is off, or waits for v5 to settle
+        }
 
         // SECURITY FIX: Verify Nostr event signature before processing
-        const isValidSignature = await this.verifyNostrEventSignature(event);
+        const isValidSignature = await verifySyncEvent(event, this.nostrPublicKey!);
         if (!isValidSignature) {
           this.log('warn', 'nostr', 'Rejected event with invalid signature', {
             eventId: event.id?.substring(0, 8),
@@ -796,36 +1104,36 @@ export class SyncService {
         });
 
         if (event?.content) {
-          const content = this.chunks.accept(event.content);
-          if (content === null) {
-            const address = event.tags.find((tag: string[]) => tag[0] === 'd')?.[1] || '';
-            for (const request of this.chunks.missing(event.content, address, event.pubkey)) {
+          const read = await readSyncEvent(event, this.encryptionKey!, this.chunks, {
+            chainId: this.chainId!,
+            deviceId: this.deviceId!,
+          });
+          if (read.kind === 'partial') {
+            for (const request of read.requests) {
               conn.ws?.send(request);
             }
             this.processedEventIds.delete(event.id);
             return;
           }
-          const syncMsg = await this.decryptMessage(content);
-          if (syncMsg) {
-            if (syncMsg.deviceId === this.deviceId) {
-              this.log('debug', 'msg', 'Ignoring own message');
-            } else if (syncMsg.chainId !== this.chainId) {
-              this.log('debug', 'msg', 'Ignoring message from different chain');
-            } else {
-              this.log('info', 'msg', 'Received sync message', {
-                type: syncMsg.type,
-                fromDevice: syncMsg.deviceId?.substring(0, 8),
-                deviceName: syncMsg.deviceName,
-                sequence: syncMsg.sequence,
-              });
-              await this.processSyncMessage(syncMsg);
-            }
-          } else {
+          if (read.kind === 'own') {
+            this.log('debug', 'msg', 'Ignoring own message');
+          } else if (read.kind === 'foreign') {
+            this.log('debug', 'msg', 'Ignoring message from different chain');
+          } else if (read.kind === 'undecryptable') {
             this.log('debug', 'crypto', 'Failed to decrypt message (wrong key or not our message)');
+          } else {
+            this.log('info', 'msg', 'Received sync message', {
+              type: read.msg.type,
+              fromDevice: read.msg.deviceId?.substring(0, 8),
+              deviceName: read.msg.deviceName,
+              sequence: read.msg.sequence,
+            });
+            await this.processSyncMessage(read.msg);
           }
         }
       } else if (msgType === 'OK') {
         const [, eventId, success, message] = parsed;
+        this.monitor?.relayAck(conn.url, String(eventId), success === true, message);
         if (success) {
           for (const [type, delivery] of this.deliveries) {
             if (!delivery.batch.acknowledge(eventId) || !delivery.batch.complete) {
@@ -837,7 +1145,9 @@ export class SyncService {
               if (![...this.deliveries.values()].some(({ batch }) => batch.exhausted)) {
                 this.lastError = '';
               }
-              if (
+              if (isFrames(delivery.msg)) {
+                await delivery.msg.onAcked?.();
+              } else if (
                 type === 'update' &&
                 delivery.msg.payload.bundle &&
                 this.vaultAdapter?.onPublished
@@ -864,6 +1174,10 @@ export class SyncService {
         if (String(parsed[1]).startsWith('parts_')) {
           conn.ws?.send(JSON.stringify(['CLOSE', parsed[1]]));
         }
+        if (parsed[1] === conn.v5SubId) {
+          conn.v5Ready = true;
+          await this.settleV5();
+        }
         this.log('info', 'nostr', 'End of stored events', { relay: conn.url });
       } else if (msgType === 'NOTICE') {
         this.log('info', 'nostr', 'Relay notice', { relay: conn.url, notice: parsed[1] });
@@ -881,62 +1195,6 @@ export class SyncService {
     }
   }
 
-  // SECURITY FIX: Verify Nostr event BIP340 Schnorr signature
-  private async verifyNostrEventSignature(event: NostrEvent): Promise<boolean> {
-    try {
-      if (event.kind !== NOSTR_EVENT_KIND || event.pubkey !== this.nostrPublicKey) {
-        return false;
-      }
-      if (
-        !event.id ||
-        !event.pubkey ||
-        !event.sig ||
-        !event.created_at ||
-        event.kind === undefined
-      ) {
-        return false;
-      }
-
-      // Reconstruct event data for hashing (NIP-01 format)
-      const eventData = [
-        0,
-        event.pubkey,
-        event.created_at,
-        event.kind,
-        event.tags || [],
-        event.content || '',
-      ];
-      const eventJson = JSON.stringify(eventData);
-      const eventHash = sha256(new TextEncoder().encode(eventJson));
-      const expectedId = bytesToHex(eventHash);
-
-      // Verify event ID matches hash
-      if (event.id !== expectedId) {
-        this.log('warn', 'crypto', 'Event ID mismatch', {
-          expected: expectedId.substring(0, 8),
-          received: event.id.substring(0, 8),
-        });
-        return false;
-      }
-
-      // Verify BIP340 Schnorr signature
-      const sigBytes = hexToBytes(event.sig);
-      const pubkeyBytes = hexToBytes(event.pubkey);
-
-      const isValid = await secp256k1.schnorr.verifyAsync(sigBytes, eventHash, pubkeyBytes);
-
-      if (!isValid) {
-        this.log('warn', 'crypto', 'Invalid Schnorr signature');
-      }
-
-      return isValid;
-    } catch (error: unknown) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      this.log('error', 'crypto', 'Signature verification failed', { error: errorMessage });
-      return false;
-    }
-  }
-
   private async processSyncMessage(msg: SyncMessage): Promise<void> {
     this.log('info', 'sync', 'Processing message', {
       type: msg.type,
@@ -945,26 +1203,12 @@ export class SyncService {
       sequence: msg.sequence,
     });
 
-    await this.updateRemoteDevice(msg);
-
-    switch (msg.type) {
-      case 'announce':
-        if (msg.payload.action === 'online') {
-          await this.handlePeerOnline(msg);
-        }
-        break;
-
-      case 'request':
-        if (msg.payload.action === 'sync') {
-          await this.handleSyncRequest(msg);
-        }
-        break;
-
-      case 'response':
-      case 'update':
-        await this.handlePasskeyUpdate(msg);
-        break;
-    }
+    await dispatchMessage(msg, {
+      device: (peer) => this.updateRemoteDevice(peer),
+      online: (peer) => this.handlePeerOnline(peer),
+      request: (peer) => this.handleSyncRequest(peer),
+      bundle: (peer) => this.handlePasskeyUpdate(peer),
+    });
   }
 
   private async updateRemoteDevice(msg: SyncMessage): Promise<void> {
@@ -1008,6 +1252,10 @@ export class SyncService {
 
       await chrome.storage.local.set({ [SYNC_DEVICES_KEY]: chain });
       this.log('debug', 'device', 'Saved device list', { deviceCount: chain.devices.length });
+
+      if (this.session && msg.deviceId !== this.deviceId) {
+        await this.session.noteV4Device(msg.deviceId, msg.v5 === true, await this.knownV4Devices());
+      }
     } catch (error: unknown) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       this.log('error', 'device', 'Failed to update remote device', { error: errorMessage });
@@ -1047,19 +1295,10 @@ export class SyncService {
 
     const bundle = await this.createEncryptedBundle(passkeys, totpEntries, deletions);
 
-    const response: SyncMessage = {
-      type: 'response',
-      chainId: this.chainId!,
-      deviceId: this.deviceId!,
-      deviceName: this.deviceName || undefined,
-      deviceType: this.getDeviceType(),
-      timestamp: Date.now(),
-      sequence: ++this.messageSequence,
-      payload: {
-        requestId: msg.payload.requestId,
-        bundle,
-      },
-    };
+    const response = this.buildMessage('response', {
+      requestId: msg.payload.requestId,
+      bundle,
+    });
 
     this.log('info', 'sync', 'Sending passkeys in response', { passkeyCount: passkeys.length });
     await this.broadcastMessage(response);
@@ -1094,20 +1333,18 @@ export class SyncService {
       this.log('warn', 'sync', 'Not connected, cannot request sync');
       return;
     }
+    await this.session?.request().catch((error) => this.log('error', 'v5', String(error)));
+    await this.requestV4();
+  }
 
-    const request: SyncMessage = {
-      type: 'request',
-      chainId: this.chainId!,
-      deviceId: this.deviceId!,
-      deviceName: this.deviceName || undefined,
-      deviceType: this.getDeviceType(),
-      timestamp: Date.now(),
-      sequence: ++this.messageSequence,
-      payload: {
-        action: 'sync',
-        requestId: crypto.randomUUID(),
-      },
-    };
+  private async requestV4(): Promise<void> {
+    if (!this.v4Live()) {
+      return;
+    }
+    const request = this.buildMessage('request', {
+      action: 'sync',
+      requestId: crypto.randomUUID(),
+    });
 
     this.log('info', 'sync', 'Requesting sync from peers', {
       requestId: request.payload.requestId,
@@ -1123,6 +1360,10 @@ export class SyncService {
       this.log('warn', 'sync', 'Not connected, skipping passkey broadcast');
       return;
     }
+    await this.session?.share().catch((error) => this.log('error', 'v5', String(error)));
+    if (!this.v4Live()) {
+      return;
+    }
 
     const snapshot = this.vaultAdapter
       ? await this.vaultSnapshot()
@@ -1133,16 +1374,7 @@ export class SyncService {
       snapshot.deletions
     );
 
-    const update: SyncMessage = {
-      type: 'update',
-      chainId: this.chainId,
-      deviceId: this.deviceId!,
-      deviceName: this.deviceName || undefined,
-      deviceType: this.getDeviceType(),
-      timestamp: Date.now(),
-      sequence: ++this.messageSequence,
-      payload: { bundle },
-    };
+    const update = this.buildMessage('update', { bundle });
 
     await this.broadcastMessage(update);
     this.log('info', 'sync', 'Broadcasted passkey update', { passkeyCount: passkeys.length });
@@ -1162,7 +1394,7 @@ export class SyncService {
     // Serialize preparation so encryption cannot enqueue an older snapshot last.
     const task = this.preparing.then(async () => {
       const current = this.pendingMessages.get(msg.type);
-      if (current) {
+      if (current && !isFrames(current)) {
         if (
           !msg.payload.bundle &&
           !current.payload.bundle &&
@@ -1208,15 +1440,7 @@ export class SyncService {
     try {
       let delivery = this.deliveries.get(msg.type);
       if (!delivery) {
-        const encrypted = await this.encryptMessage(msg);
-        const frames = [];
-        for (const [index, content] of splitMessage(encrypted).entries()) {
-          const event = await this.createNostrEvent(content, msg.type, index);
-          if (new TextEncoder().encode(JSON.stringify(['EVENT', event])).length > MAX_EVENT_BYTES) {
-            throw new Error('Sync event exceeds relay message limit');
-          }
-          frames.push(event);
-        }
+        const frames = isFrames(msg) ? msg.frames : await this.v4Frames(msg);
         // A newer snapshot may have arrived during signing.
         if (this.pendingMessages.get(msg.type) !== msg) {
           return;
@@ -1230,6 +1454,7 @@ export class SyncService {
         for (const conn of this.openConnections()) {
           try {
             conn.ws!.send(frame);
+            this.monitor?.relaySent(conn.url, event.id);
           } catch (error) {
             this.lastError = String(error);
           }
@@ -1270,6 +1495,19 @@ export class SyncService {
     );
   }
 
+  private async v4Frames(msg: SyncMessage): Promise<NostrEvent[]> {
+    const encrypted = await this.encryptMessage(msg);
+    const frames = [];
+    for (const [index, content] of splitMessage(encrypted).entries()) {
+      const event = await this.createNostrEvent(content, msg.type, index);
+      if (new TextEncoder().encode(JSON.stringify(['EVENT', event])).length > MAX_EVENT_BYTES) {
+        throw new Error('Sync event exceeds relay message limit');
+      }
+      frames.push(event);
+    }
+    return frames;
+  }
+
   retryPending(): void {
     this.lastError = '';
     for (const { batch } of this.deliveries.values()) {
@@ -1287,90 +1525,30 @@ export class SyncService {
       throw new Error('Nostr keys not initialized');
     }
 
-    const created_at = Math.floor(Date.now() / 1000);
-    const pubkey = this.nostrPublicKey;
-    const snapshot = type === 'update' || type === 'response';
-    const tags = snapshot
-      ? [
-          ['d', `${SYNC_EVENT_PREFIX}-${this.chainId}-${this.deviceId}-${type}-${part}`],
-          ['h', this.chainId!],
-        ]
-      : [['d', `${SYNC_EVENT_PREFIX}-${this.chainId}`]];
-
-    // Create the event data for hashing (NIP-01 format)
-    const eventData = [0, pubkey, created_at, NOSTR_EVENT_KIND, tags, content];
-    const eventJson = JSON.stringify(eventData);
-
-    // Hash the serialized event to get the event ID
-    const eventHash = sha256(new TextEncoder().encode(eventJson));
-    const id = bytesToHex(eventHash);
-
-    // Sign the event ID with BIP340 Schnorr signature
-    const sig = await secp256k1.schnorr.signAsync(eventHash, this.nostrPrivateKey);
-    const sigHex = bytesToHex(sig);
-
+    const keys = { nostrPrivateKey: this.nostrPrivateKey, nostrPublicKey: this.nostrPublicKey };
+    const event = await signSyncEvent(keys, this.chainId!, this.deviceId!, content, type, part);
     this.log('debug', 'nostr', 'Created signed event', {
-      id: id.substring(0, 8),
-      pubkey: pubkey.substring(0, 8),
-      sigLen: sigHex.length,
+      id: event.id.substring(0, 8),
+      pubkey: event.pubkey.substring(0, 8),
+      sigLen: event.sig.length,
     });
-
-    return {
-      id,
-      pubkey,
-      created_at,
-      kind: NOSTR_EVENT_KIND,
-      tags,
-      content,
-      sig: sigHex,
-    };
+    return event;
   }
 
   private async encryptMessage(msg: SyncMessage): Promise<string> {
     if (!this.encryptionKey) {
       throw new Error('Encryption key not initialized');
     }
-
-    const encoder = new TextEncoder();
-    const data = encoder.encode(JSON.stringify(msg));
-    const nonce = crypto.getRandomValues(new Uint8Array(12));
-
-    const ciphertext = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: nonce },
-      this.encryptionKey,
-      data
-    );
-
-    return JSON.stringify({
-      n: this.arrayBufferToBase64(nonce),
-      c: this.arrayBufferToBase64(ciphertext),
-    });
+    return sealMessage(this.encryptionKey, msg);
   }
 
   private async decryptMessage(encrypted: string): Promise<SyncMessage | null> {
     if (!this.encryptionKey) {
       return null;
     }
-
-    try {
-      const { n, c } = JSON.parse(encrypted);
-      const nonce = this.base64ToArrayBuffer(n);
-      const ciphertext = this.base64ToArrayBuffer(c);
-
-      const decrypted = await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: nonce.buffer as ArrayBuffer },
-        this.encryptionKey,
-        ciphertext.buffer as ArrayBuffer
-      );
-
-      const decoder = new TextDecoder();
-      return JSON.parse(decoder.decode(decrypted));
-    } catch {
-      return null;
-    }
+    return openMessage(this.encryptionKey, encrypted);
   }
 
-  // SECURITY FIX: passkeyIds no longer exposed outside encrypted payload
   private async createEncryptedBundle(
     passkeys: SyncPasskey[],
     totpEntries: SyncTotpEntry[],
@@ -1380,38 +1558,14 @@ export class SyncService {
       throw new Error('Encryption key not initialized');
     }
 
-    // Include passkeyIds INSIDE the encrypted payload
-    const bundlePayload = {
-      passkeys,
-      deletions:
-        deletions ?? (this.vaultAdapter ? (await this.vaultSnapshot()).deletions || [] : []),
-      passkeyIds: passkeys.map((p) => p.id),
+    const tombstones =
+      deletions ?? (this.vaultAdapter ? (await this.vaultSnapshot()).deletions || [] : []);
+    // The bridge never carries a key type older builds cannot use.
+    return sealBundle(this.encryptionKey, this.deviceId!, {
+      passkeys: bridgePasskeys(passkeys),
       totpEntries,
-      totpIds: totpEntries.map((e) => e.id),
-      timestamp: Date.now(),
-      deviceId: this.deviceId,
-    };
-
-    const encoder = new TextEncoder();
-    const data = encoder.encode(JSON.stringify(bundlePayload));
-    const nonce = crypto.getRandomValues(new Uint8Array(12));
-
-    const ciphertext = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: nonce },
-      this.encryptionKey,
-      data
-    );
-
-    return {
-      version: SYNC_BUNDLE_VERSION, // Version bump for new format
-      deviceId: this.deviceId!,
-      timestamp: Date.now(),
-      nonce: this.arrayBufferToBase64(nonce),
-      ciphertext: this.arrayBufferToBase64(ciphertext),
-      // SECURITY FIX: Only expose count, not individual IDs
-      passkeyCount: passkeys.length,
-      totpCount: totpEntries.length,
-    };
+      deletions: tombstones,
+    });
   }
 
   private async decryptBundle(bundle: EncryptedPasskeyBundle): Promise<{
@@ -1422,49 +1576,7 @@ export class SyncService {
     if (!this.encryptionKey) {
       throw new Error('Encryption key not initialized');
     }
-
-    if (bundle.version !== SYNC_BUNDLE_VERSION) {
-      throw new Error('Unsupported sync bundle version');
-    }
-    const nonce = this.base64ToArrayBuffer(bundle.nonce);
-    const ciphertext = this.base64ToArrayBuffer(bundle.ciphertext);
-
-    const decrypted = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: nonce.buffer as ArrayBuffer },
-      this.encryptionKey,
-      ciphertext.buffer as ArrayBuffer
-    );
-
-    const decoder = new TextDecoder();
-    const payload = JSON.parse(decoder.decode(decrypted));
-
-    // v4 bundles require explicit collections; legacy peers use separate keys.
-    if (Array.isArray(payload)) {
-      throw new Error('Invalid v4 bundle');
-    }
-    return {
-      passkeys: payload.passkeys || [],
-      totpEntries: payload.totpEntries || [],
-      deletions: payload.deletions || [],
-    };
-  }
-
-  private arrayBufferToBase64(buffer: ArrayBuffer | Uint8Array): string {
-    const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-    let binary = '';
-    for (let i = 0; i < bytes.length; i++) {
-      binary += String.fromCharCode(bytes[i]);
-    }
-    return btoa(binary);
-  }
-
-  private base64ToArrayBuffer(base64: string): Uint8Array {
-    const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    return bytes;
+    return openBundle<SyncPasskey, SyncTotpEntry>(this.encryptionKey, bundle);
   }
 
   getStatus(): {
@@ -1493,6 +1605,8 @@ export class SyncService {
     this.chunks.clear();
     this.knownDevices.clear();
     this.lastBroadcastTime = 0;
+    this.closeSession();
+    this.monitor = null;
 
     // Stop any initialization still in flight at its next await.
     this.initGeneration++;
@@ -1524,9 +1638,10 @@ export class SyncService {
       const ws = conn.ws;
       if (ws) {
         conn.ws = null;
-        if (conn.subId && ws.readyState === WebSocket.OPEN) {
+        for (const subId of [conn.subId, conn.v5SubId]) {
+          if (!subId || ws.readyState !== WebSocket.OPEN) continue;
           try {
-            ws.send(JSON.stringify(['CLOSE', conn.subId]));
+            ws.send(JSON.stringify(['CLOSE', subId]));
           } catch {
             // Ignore errors when closing subscription - socket may already be closing
           }

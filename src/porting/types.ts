@@ -5,6 +5,7 @@
  */
 
 import type { BackupFlags, BackupSource } from '../sync/backup-flags';
+import type { FolderState } from '../sync/folders';
 
 export type OtpType = 'totp' | 'hotp';
 export type OtpAlgorithm = 'SHA1' | 'SHA256' | 'SHA512';
@@ -60,6 +61,11 @@ export interface PortablePasskey {
    */
   id?: string;
   prfKey?: string;
+  /**
+   * COSE algorithm the file recorded. Absent means ES256. For ML-DSA,
+   * `privateKey` is the base64 32-byte seed.
+   */
+  algorithm?: number;
 }
 
 /** What a parser hands back: everything it understood plus what it skipped. */
@@ -69,6 +75,8 @@ export interface ParsedImport {
   otp: PortableOtp[];
   passkeys: PortablePasskey[];
   warnings: string[];
+  /** Set only by Fenko's own backup parser, for a backup that has folders. */
+  folders?: FolderState;
 }
 
 /** A file offered for import, pre-parsed as JSON when it looked like JSON. */

@@ -37,6 +37,33 @@ vault.upsert(signed)
 let result = vault.loadPasskeys()[0].toJSON()
 require(result["prfKey"] as? String == "keep-prf", "native sign discarded PRF key")
 require(result["updatedAt"] as? Double == 3.0, "native sign discarded restore revision")
+// Sync v5 fields ride through a native sign (read, bump counter, write).
+var v5 = restored
+v5["algorithm"] = -7
+v5["hlc"] = "000000000003-0001-dev"
+defaults.set(json([v5]), forKey: "passkeys")
+var signing = vault.loadPasskeys()[0]
+signing.counter += 1
+vault.upsert(signing)
+let signedV5 = vault.loadPasskeys()[0].toJSON()
+require(signedV5["algorithm"] as? Int == -7, "native sign dropped the key type")
+require(signedV5["hlc"] as? String == "000000000003-0001-dev", "native sign dropped the clock")
+// The native signer has ES256, ML-DSA-44 and ML-DSA-65; other key types are skipped.
+require(PasskeyRecord.fromJSON(record)!.coseAlgorithm == -7, "legacy record must sign as ES256")
+var nullType = record
+nullType["algorithm"] = NSNull()
+require(PasskeyRecord.fromJSON(nullType)!.coseAlgorithm == -7, "null key type is ES256")
+for signable in [-7, -48, -49] {
+    var typed = record
+    typed["algorithm"] = signable
+    let parsed = PasskeyRecord.fromJSON(typed)!
+    require(parsed.isSignable && parsed.coseAlgorithm == signable, "signable record rejected: \(signable)")
+}
+for other in [-50, -8, "x", true, -48.5] as [Any] {
+    var typed = record
+    typed["algorithm"] = other
+    require(!PasskeyRecord.fromJSON(typed)!.isSignable, "unsupported record would be signed: \(other)")
+}
 var a = restored
 a["updatedAt"] = 4.5
 a["label"] = "a"
@@ -65,6 +92,9 @@ for fixture in fixtures {
         if let expected = fixture["backupEligible"] as? Bool {
             require(winner["backupEligible"] as? Bool == expected, "fixture backup flags")
         }
+        if let expected = fixture["algorithm"] as? Int {
+            require(winner["algorithm"] as? Int == expected, "fixture key type")
+        }
     }
 }
 let idFixturesURL = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -82,4 +112,14 @@ for fixture in idFixtures {
     defaults.set(json([imported]), forKey: "passkeys")
     require(vault.findPasskey(credentialId: expected)?.id == stored, "lookup by decoded ID: \(fixture["name"]!)")
 }
+// A record unshared from every chain leaves; the web app owns the drop list.
+vault.resetVault()
+vault.saveSnapshotFromWeb(passkeys: json([record]), totp: nil, syncConfig: "{}", syncDevices: nil, customRelays: nil)
+let drop: [String: Any] = ["kind": "passkey", "id": "p", "deletedAt": 9.0]
+vault.saveSnapshotFromWeb(passkeys: json([record]), totp: nil, syncConfig: json(["drops": [drop]]), syncDevices: nil, customRelays: nil)
+require(vault.loadPasskeys().isEmpty, "dropped passkey stayed")
+let keptConfig = try JSONSerialization.jsonObject(with: Data(defaults.string(forKey: "sync_config")!.utf8)) as! [String: Any]
+require((keptConfig["deletions"] as? [Any])?.isEmpty == true, "drop became a deletion")
+vault.saveSnapshotFromWeb(passkeys: json([record]), totp: nil, syncConfig: json(["drops": [Any]()]), syncDevices: nil, customRelays: nil)
+require(vault.loadPasskeys().count == 1, "shared-again passkey stayed out")
 print("iOS native snapshot merge: PASS")
