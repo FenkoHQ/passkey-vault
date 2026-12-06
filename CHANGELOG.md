@@ -6,26 +6,6 @@ All notable changes to Passkey Vault are documented here. The format follows
 
 ## [Unreleased]
 
-### Fixed
-
-- The vault no longer asks for the PIN again about 30 seconds after unlocking.
-  Chrome stops an idle extension service worker, and the unlock key lived only
-  in its memory, so the auto-lock timeout never took effect. The key is now
-  kept in session storage, which stays in memory, is cleared when the browser
-  quits and cannot be read by content scripts. The vault locks once the
-  timeout passes with no activity, using a browser alarm (new `alarms`
-  permission) when the worker is asleep. Firefox before 115 keeps the old
-  behaviour.
-- The "Never" auto-lock option locked the vault immediately instead of
-  keeping it unlocked.
-- WebAuthn requests now follow the browser's validation, timeout, and error
-  behavior more closely. PRF results and client data reach sites in the
-  expected form.
-- Passkey confirmation and account selection now run in extension-owned
-  dialogs. A web page cannot read the account list or approve a request by
-  scripting the dialog.
-- New sync recovery phrases no longer fail when the word list runs short.
-
 ### Security
 
 - The vault no longer keeps a log of every passkey you create or sign in with
@@ -47,6 +27,121 @@ All notable changes to Passkey Vault are documented here. The format follows
   has your recovery phrase. To cut it off, start a new sync chain and join only
   the devices you keep, which the page now offers to do. Device names and relay
   addresses on the sync Debug tab are shown as plain text.
+
+## [0.13.1] - 2026-12-06
+
+### Added
+
+- Folders for passkeys and 2FA codes, nested up to four levels deep. Create,
+  rename, move and delete folders in the extension settings or under Tools in
+  the mobile app, file an entry from its details, and narrow the vault list to
+  one folder. Deleting a folder moves what it holds to the folder above it.
+  Folders sync between devices on sync v5.
+- Backups include folders. A backup from an earlier version restores its
+  entries outside any folder.
+- Importing a backup into a vault that already holds its entries restores
+  the backup's folders and filing.
+- Sync v5. Each device has its own keys, messages carry a post-quantum
+  signature, relays no longer see a chain ID, and folders, folder membership
+  and passkey key types sync. The recovery phrase stays the same.
+- Optional device approval in sync settings. New devices must be approved
+  from an approved one, and an evicted device stops receiving the vault.
+  Once on, the recovery phrase alone no longer recovers synced data.
+- Sync settings show which devices are in sync, the state of the v4 bridge,
+  and each device's relay key for relay allowlists.
+- A device that joins a chain created on this version syncs with v5 only. One
+  that joins an older chain turns the v4 bridge on only if another device
+  still needs it.
+- When the v4 bridge ends, a device replaces the copy of the vault it left
+  on relays in the v4 format.
+- Sync sends nothing until every reachable relay has delivered what it
+  holds, and repeats each device's sync records on every relay it connects
+  to.
+- An edit made after receiving another device's edit wins even when this
+  device's clock runs slow.
+- Sync health in sync settings (a Health tab in the extension, a panel in
+  the mobile app): each relay's connection state, accepted writes,
+  round-trip time, last accepted write and last refusal, and for each
+  device when it was last seen, its sync version and whether it matches
+  this vault. Nothing from it leaves the device.
+- A sync journal on each device records devices joining and being evicted,
+  key changes, vault snapshots sent and merged with their counts, resolved
+  conflicts, relay refusals, and devices falling out of and back into sync.
+  It keeps the latest 500 entries, is stored like the vault, holds no site
+  names, accounts or keys, and can be exported from sync settings.
+- Sync settings warn when a new device joins the chain, when a device has
+  been online for over 30 minutes without matching this vault, and when no
+  relay has been reachable or accepted a write for over 5 minutes.
+- More than one sync chain per device. Create or join extra chains in sync
+  settings (a Chains tab in the extension, a panel in the mobile app), each
+  with its own recovery phrase, devices and status. Your existing chain
+  becomes the default chain and keeps syncing as before.
+- Choose which chains carry each top-level folder (a collection). Its
+  subfolders and entries follow it. Entries outside any folder stay on the
+  default chain. A collection on two chains is marked as bridged, because
+  this device copies its entries between them.
+- Taking an entry or collection off a chain removes it from that chain's
+  other devices, unless another chain they are on still carries it. Deleting
+  an entry still removes it everywhere.
+- A chain can only edit, take off or delete entries it carries on this device.
+  An entry moved between collections on different chains moves on a device
+  that is on both, whichever chain it hears from first.
+- A guide to running your own sync relay (strfry behind Caddy), with a
+  Docker Compose setup and a plugin that accepts only sync events from keys
+  you list.
+- Post-quantum passkeys. When a site lists ML-DSA-44 or ML-DSA-65 ahead of
+  ES256, the extension creates an ML-DSA passkey; otherwise it creates ES256
+  as before. Existing passkeys are unchanged. Turn it off under Advanced
+  settings to create only ES256 passkeys.
+- ML-DSA passkeys sync on sync v5 and are kept in backups. They do not travel
+  over the v4 bridge, and CXF and passkey CSV exports leave them out with a
+  warning, because those formats cannot carry the key type.
+- The Android app signs in with ML-DSA passkeys made by the extension. It
+  still creates ES256 passkeys only.
+
+### Fixed
+
+- The vault no longer asks for the PIN again about 30 seconds after unlocking.
+  Chrome stops an idle extension service worker, and the unlock key lived only
+  in its memory, so the auto-lock timeout never took effect. The key is now
+  kept in session storage, which stays in memory, is cleared when the browser
+  quits and cannot be read by content scripts. The vault locks once the
+  timeout passes with no activity, using a browser alarm (new `alarms`
+  permission) when the worker is asleep. Firefox before 115 keeps the old
+  behaviour.
+- The "Never" auto-lock option locked the vault immediately instead of
+  keeping it unlocked.
+- WebAuthn requests now follow the browser's validation, timeout, and error
+  behavior more closely. PRF results and client data reach sites in the
+  expected form.
+- Passkey confirmation and account selection now run in extension-owned
+  dialogs. A web page cannot read the account list or approve a request by
+  scripting the dialog.
+- New sync recovery phrases no longer fail when the word list runs short.
+
+### Changed
+
+- Chains created before this version keep syncing with devices that have not
+  updated, through a v4 bridge. It ends once every device has updated or
+  after 90 days, and can be turned off sooner in sync settings. Chains
+  created on this version use v5 only.
+- A passkey's key type is kept when a device on an older version sends back
+  a copy without it.
+- Backups use a new file format. This version still imports every older
+  backup, plain or password-protected, from the browser extension and the
+  mobile app. Older versions cannot import the new files, so update every
+  device before moving a backup between them.
+- A backup made by a newer version of Fenko Vault is refused with a message,
+  and nothing from it is imported.
+- Password-protected backups record how their key was derived, so a later
+  version can strengthen the encryption and still open older files.
+- Each new passkey records its key type. Passkeys created before this release
+  keep working unchanged. Import skips a passkey of a type this version cannot
+  use and lists it, instead of importing it as the wrong type.
+- New sync chains default to a 24-word recovery phrase. 12 words remain
+  available. Existing chains and recovery phrases are unchanged.
+- The Android app can now choose the recovery phrase length when
+  creating a sync chain.
 
 ## [0.12.1] - 2026-10-29
 

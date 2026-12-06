@@ -1,0 +1,58 @@
+# Fenko Vault sync relay: strfry behind Caddy.
+# Usage: copy .env.example to .env, fill it in, create policy/allowlist.txt,
+# then run `docker compose up -d --build`.
+name: fenko-relay
+
+x-logging: &logging
+  # Docker keeps each container's log as rotating JSON files on the host.
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "10"
+
+services:
+  strfry:
+    build:
+      context: .
+      args:
+        STRFRY_REF: "1.1.3"
+    image: fenko-relay-strfry:1.1.3
+    restart: unless-stopped
+    environment:
+      ALLOWLIST: /app/policy/allowlist.txt
+    volumes:
+      - ./strfry.conf:/etc/strfry.conf:ro
+      # A directory, not single files, so edits made by replacing the file are seen.
+      - ./policy:/app/policy:ro
+      - strfry-db:/app/strfry-db
+    # Not published on the host; only Caddy reaches it.
+    expose:
+      - "7777"
+    healthcheck:
+      # NIP-11 relay information document.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "--header", "Accept: application/nostr+json", "http://127.0.0.1:7777/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    logging: *logging
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      strfry:
+        condition: service_healthy
+    env_file: .env
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    logging: *logging
+
+volumes:
+  strfry-db:
+  caddy-data:
+  caddy-config:

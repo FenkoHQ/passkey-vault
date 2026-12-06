@@ -41,6 +41,8 @@ test('development version validates with a short Git abbreviation setting', () =
     GIT_CONFIG_KEY_0: 'core.abbrev',
     GIT_CONFIG_VALUE_0: '4',
   };
+  // The release workflow sets this for the whole job; this test builds a development build.
+  delete (env as NodeJS.ProcessEnv).PASSKEY_VAULT_RELEASE;
   const build = spawnSync(process.execPath, ['build-extension.js', '--target=chrome'], {
     encoding: 'utf8',
     env,

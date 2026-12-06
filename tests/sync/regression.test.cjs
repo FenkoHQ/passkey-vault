@@ -38,7 +38,7 @@ before(async () => {
   );
   mobileCode = await bundle(
     'android/web/src/app.ts',
-    '\nrender = () => {}; export { AndroidSync, getPasskeys, setPasskeys, getTotpEntries, setTotpEntries, mergeNativeSnapshot, restoreFromBin, getSyncConfig, issueHotpCode, renderTotpItem, state };',
+    '\nrender = () => {}; export { AndroidSync, getPasskeys, setPasskeys, getTotpEntries, setTotpEntries, mergeNativeSnapshot, restoreFromBin, getSyncConfig, issueHotpCode, importVault, exportVault, exportEncryptedVault, getFolderState, setFolderState, renderTotpItem, state };',
     'void boot().catch'
   );
 });
@@ -237,6 +237,9 @@ async function clients() {
   const bg = env(backgroundCode);
   const owner = Object.create(bg.api.BackgroundService.prototype);
   owner.vaultJobs = Promise.resolve();
+  // Object.create skips field initializers.
+  owner.extraSyncs = new Map();
+  owner.extraPublished = new Map();
   let records = [];
   owner.loadPasskeys = async () => records;
   owner.savePasskeys = async (value) => {
@@ -626,6 +629,9 @@ function syncOwner() {
   const relays = unreachableRelays(backgroundCode);
   const owner = Object.create(relays.e.api.BackgroundService.prototype);
   owner.vaultJobs = Promise.resolve();
+  // Object.create skips field initializers.
+  owner.extraSyncs = new Map();
+  owner.extraPublished = new Map();
   owner.syncStatus = { pendingChanges: 0, lastError: 'Relay rejected update' };
   owner.loadPasskeys = async () => [passkey];
   const { seedHash, ...publicConfig } = config;
@@ -666,6 +672,9 @@ test('browser HOTP next-code advances, persists and publishes the counter', asyn
   const e = env(backgroundCode);
   const owner = Object.create(e.api.BackgroundService.prototype);
   owner.vaultJobs = Promise.resolve();
+  // Object.create skips field initializers.
+  owner.extraSyncs = new Map();
+  owner.extraPublished = new Map();
   owner.syncStatus = { pendingChanges: 0 };
   owner.updateSyncStatus = async (update) =>
     Object.assign(
@@ -742,6 +751,9 @@ test('a stalled sync request does not block a passkey lookup', async () => {
   const e = env(backgroundCode);
   const owner = Object.create(e.api.BackgroundService.prototype);
   owner.vaultJobs = Promise.resolve();
+  // Object.create skips field initializers.
+  owner.extraSyncs = new Map();
+  owner.extraPublished = new Map();
   let release;
   owner.handleTriggerSync = () =>
     new Promise((resolve) => {
@@ -924,6 +936,9 @@ for (const fixture of require('./merge-fixtures.json')) {
       assert.equal(e.api.getPasskeys()[0].counter, fixture.counter);
       if ('backupEligible' in fixture) {
         assert.equal(e.api.getPasskeys()[0].backupEligible, fixture.backupEligible);
+      }
+      if ('algorithm' in fixture) {
+        assert.equal(e.api.getPasskeys()[0].algorithm, fixture.algorithm);
       }
     }
   });
@@ -1174,6 +1189,9 @@ test('messages wait for the restored session before checking the lock', async ()
   const e = env(backgroundCode);
   const owner = Object.create(e.api.BackgroundService.prototype);
   owner.vaultJobs = Promise.resolve();
+  // Object.create skips field initializers.
+  owner.extraSyncs = new Map();
+  owner.extraPublished = new Map();
   let restore;
   owner.sessionRestored = new Promise((resolve) => {
     restore = resolve;
@@ -1273,6 +1291,9 @@ async function backgroundWithVault(records, stored = {}) {
     Object.entries(items).forEach(([key, value]) => values.set(key, value));
   const owner = Object.create(e.api.BackgroundService.prototype);
   owner.vaultJobs = Promise.resolve();
+  // Object.create skips field initializers.
+  owner.extraSyncs = new Map();
+  owner.extraPublished = new Map();
   owner.loadPasskeys = async () => records;
   owner.savePasskeys = async (next) => {
     records = next;
@@ -1376,6 +1397,7 @@ test('a new passkey records the flags it registered with', async () => {
   assert.equal(created.backupEligible, true);
   assert.equal(created.backupState, false);
   assert.equal(created.backupSource, 'created');
+  assert.equal(created.algorithm, -7);
   const attestedFlags = Buffer.from(response.credential.response.authenticatorData, 'base64')[32];
   assert.equal(attestedFlags & (BE | BS), BE);
 });
@@ -1401,4 +1423,190 @@ test('the per-passkey switch sets both flags, marks the choice and bumps the rev
   assert.equal(record.backupState, true);
   assert.equal(record.backupSource, 'manual');
   assert.ok(record.updatedAt > 5);
+});
+
+// Mobile backups: the shared v2 format, v1 files, and refusal of newer ones.
+function mobileWithBridge() {
+  const e = env(mobileCode);
+  const saved = [];
+  const toasts = [];
+  e.context.AndroidBridge = {
+    copyText() {},
+    toast: (message) => toasts.push(message),
+    saveFile: (name, mime, content) => saved.push(JSON.parse(content)),
+  };
+  return { ...e, saved, toasts };
+}
+
+const backupPasskey = {
+  ...passkey,
+  credentialId: 'p',
+  user: { id: null, name: 'a', displayName: 'a' },
+};
+const backupTotp = {
+  id: 't',
+  type: 'totp',
+  issuer: 'GitHub',
+  account: 'a',
+  secretB64: 'SGk=',
+  algorithm: 'SHA1',
+  digits: 6,
+  period: 30,
+  counter: 0,
+  createdAt: 1,
+};
+const syncOff = { enabled: false, chainId: null, deviceId: null, deviceName: null, seedHash: null };
+
+async function mobileEncrypt(password, plaintext) {
+  const salt = webcrypto.getRandomValues(new Uint8Array(32));
+  const iv = webcrypto.getRandomValues(new Uint8Array(12));
+  const material = await webcrypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  );
+  const key = await webcrypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt']
+  );
+  const data = await webcrypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, Buffer.from(plaintext));
+  const b64 = (bytes) => Buffer.from(bytes).toString('base64');
+  return { data: b64(new Uint8Array(data)), iv: b64(iv), salt: b64(salt) };
+}
+
+test('mobile imports a v1 Android plain backup', async () => {
+  const m = mobileWithBridge();
+  await m.api.importVault(
+    JSON.stringify({
+      version: 'fenko-vault-android-0.1.0',
+      exportType: 'full',
+      exportedAt: 1,
+      passkeys: [backupPasskey],
+      totpEntries: [backupTotp],
+      deletions: [],
+      syncConfig: syncOff,
+      syncDevices: null,
+      customRelays: ['wss://relay.example'],
+    })
+  );
+  assert.equal(m.api.getPasskeys().length, 1);
+  assert.equal(m.api.getTotpEntries().length, 1);
+  assert.deepEqual(JSON.parse(m.storage.get('custom_relays')), ['wss://relay.example']);
+});
+
+test('mobile imports v1 encrypted backups from Android and from the extension', async () => {
+  const inner = {
+    version: '1.0',
+    exportType: 'full',
+    passkeys: [backupPasskey],
+    totpEntries: [backupTotp],
+  };
+  const sealed = await mobileEncrypt('pw-123456', JSON.stringify(inner));
+  const android = { encrypted: true, version: '1.0', algorithm: 'AES-256-GCM', ...sealed };
+  const extension = { ...android, passkeyCount: 1, totpCount: 1 };
+  for (const file of [android, extension]) {
+    const m = mobileWithBridge();
+    m.api.state.importPassword = 'pw-123456';
+    await m.api.importVault(JSON.stringify(file));
+    assert.equal(m.api.getPasskeys().length, 1);
+    assert.equal(m.api.getTotpEntries().length, 1);
+  }
+});
+
+test('mobile v2 exports round-trip, plain and encrypted', async () => {
+  const source = mobileWithBridge();
+  source.api.setPasskeys([{ ...backupPasskey, algorithm: -7 }]);
+  source.api.setTotpEntries([backupTotp]);
+  source.api.exportVault();
+  await source.api.exportEncryptedVault('pw-123456');
+  const [plain, envelope] = source.saved;
+
+  assert.equal(plain.format, 'fenko-vault-backup');
+  assert.equal(plain.formatVersion, 2);
+  assert.equal(plain.app.platform, 'android');
+  assert.equal(plain.passkeys, undefined);
+  assert.equal(envelope.encrypted, undefined);
+  assert.equal(envelope.encryption.iterations, 100000);
+
+  for (const file of [plain, envelope]) {
+    const target = mobileWithBridge();
+    target.api.state.importPassword = 'pw-123456';
+    await target.api.importVault(JSON.stringify(file));
+    assert.equal(target.api.getPasskeys()[0].algorithm, -7);
+    assert.equal(target.api.getTotpEntries().length, 1);
+  }
+});
+
+test('mobile refuses a newer backup format and imports nothing', async () => {
+  const source = mobileWithBridge();
+  source.api.setPasskeys([backupPasskey]);
+  source.api.exportVault();
+  await source.api.exportEncryptedVault('pw-123456');
+
+  for (const file of source.saved) {
+    const target = mobileWithBridge();
+    target.api.state.importPassword = 'pw-123456';
+    await target.api.importVault(JSON.stringify({ ...file, formatVersion: 3 }));
+    assert.equal(target.api.getPasskeys().length, 0);
+    assert.equal(target.storage.get('sync_deletions'), undefined);
+    assert.match(target.toasts.at(-1), /newer version of Fenko Vault/);
+  }
+});
+
+test('mobile backups carry folders; a v1 backup leaves records at the root', async () => {
+  const folders = {
+    folders: [{ id: 'work', name: 'Work', parentId: null, createdAt: 1, updatedAt: 2 }],
+    memberships: [{ recordKind: 'totp', recordId: 't', folderId: 'work', updatedAt: 3 }],
+  };
+  const source = mobileWithBridge();
+  source.api.setTotpEntries([backupTotp]);
+  source.api.setFolderState(folders);
+  source.api.exportVault();
+  await source.api.exportEncryptedVault('pw-123456');
+
+  for (const file of source.saved) {
+    assert.equal(file.passkeys, undefined);
+    const target = mobileWithBridge();
+    target.api.state.importPassword = 'pw-123456';
+    await target.api.importVault(JSON.stringify(file));
+    const restored = target.api.getFolderState();
+    assert.deepEqual(JSON.parse(JSON.stringify(restored.folders.map((f) => f.name))), ['Work']);
+    assert.equal(restored.memberships[0].folderId, 'work');
+  }
+
+  const v1 = mobileWithBridge();
+  await v1.api.importVault(
+    JSON.stringify({
+      version: 'fenko-vault-android-0.1.0',
+      passkeys: [],
+      totpEntries: [backupTotp],
+    })
+  );
+  assert.equal(v1.api.getTotpEntries().length, 1);
+  assert.equal(v1.api.getFolderState().memberships.length, 0);
+});
+
+test('mobile skips passkeys with an unknown algorithm and keeps the rest', async () => {
+  const m = mobileWithBridge();
+  await m.api.importVault(
+    JSON.stringify({
+      format: 'fenko-vault-backup',
+      formatVersion: 2,
+      app: { platform: 'test', version: '0' },
+      vault: {
+        passkeys: [
+          backupPasskey,
+          { ...backupPasskey, id: 'ed', credentialId: 'ed', algorithm: -8 },
+        ],
+        totpEntries: [],
+      },
+    })
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(m.api.getPasskeys().map((p) => p.id))), ['p']);
+  assert.match(m.toasts.at(-1), /Skipped 1 passkey/);
 });

@@ -17,6 +17,7 @@
  * Every problem is collected, so one failing ceremony reports all of them.
  */
 
+import { ml_dsa44, ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { decodeCbor, type CborValue } from './cbor-strict';
 import {
   b64url,
@@ -48,6 +49,23 @@ const COSE_KTY_EC2 = 2;
 const COSE_CRV_P256 = 1;
 const ES256 = -7;
 
+/**
+ * ML-DSA in COSE, read from RFC 9964 (not from the vault's code): key type
+ * AKP (7, §8.1.2.1) whose only key parameter here is `pub` (-1, §8.1.3.1),
+ * the raw FIPS 204 public key; algorithms -48 ML-DSA-44 and -49 ML-DSA-65
+ * (§8.1.1). Signatures are pure ML-DSA with an empty context (§5). The
+ * SubjectPublicKeyInfo is RFC 9881's: id-ml-dsa-44/65 is
+ * 2.16.840.1.101.3.4.3.17/18, parameters absent.
+ */
+const COSE_KTY_AKP = 7;
+const COSE_AKP_PUB = -1;
+/** OBJECT IDENTIFIER tag, length and 2.16.840.1.101.3.4.3; the last arc picks the set. */
+const ML_DSA_OID_PREFIX = [0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03];
+const ML_DSA: Record<number, { dsa: typeof ml_dsa44; oidArc: number; pub: number; sig: number }> = {
+  [-48]: { dsa: ml_dsa44, oidArc: 17, pub: 1312, sig: 2420 },
+  [-49]: { dsa: ml_dsa65, oidArc: 18, pub: 1952, sig: 3309 },
+};
+
 /** Order of the P-256 group, for signature range checks. */
 const P256_N = BigInt('0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551');
 
@@ -72,7 +90,12 @@ export interface ParsedAuthenticatorData {
 export interface CredentialRecord {
   id: string;
   rawId: Uint8Array;
-  publicKey: CryptoKey;
+  /** COSE algorithm of the credential public key. */
+  algorithm: number;
+  /** The ES256 key; null for an ML-DSA credential. */
+  publicKey: CryptoKey | null;
+  /** The ML-DSA public key (COSE `pub`); absent for ES256. */
+  mlDsaPublicKey?: Uint8Array;
   publicKeyCose: Uint8Array;
   signCount: number;
   uvInitialized: boolean;
@@ -299,6 +322,43 @@ async function importCoseKey(
   }
 }
 
+/** The `pub` of an RFC 9964 AKP COSE key for ML-DSA, or null with issues recorded. */
+function readAkpKey(cose: Map<CborValue, CborValue>, issues: string[]): Uint8Array | null {
+  for (const key of cose.keys()) {
+    if (![COSE_KTY, COSE_ALG, COSE_AKP_PUB].includes(key as number)) {
+      issues.push(`unexpected AKP key parameter ${String(key)}`);
+    }
+  }
+  const keys = [...cose.keys()].join();
+  if (keys !== [COSE_KTY, COSE_ALG, COSE_AKP_PUB].join()) {
+    issues.push(`AKP key parameters are [${keys}], not in canonical order 1, 3, -1`);
+  }
+  const params = ML_DSA[cose.get(COSE_ALG) as number];
+  if (!params) {
+    issues.push(`AKP alg ${String(cose.get(COSE_ALG))} is not ML-DSA-44 or ML-DSA-65`);
+    return null;
+  }
+  const pub = cose.get(COSE_AKP_PUB);
+  if (!(pub instanceof Uint8Array) || pub.length !== params.pub) {
+    issues.push(`AKP pub is not a ${params.pub}-byte public key`);
+    return null;
+  }
+  return pub;
+}
+
+/** RFC 9881 SubjectPublicKeyInfo for an ML-DSA key, built from the RFC's ASN.1. */
+export function mlDsaSpkiFor(algorithm: number, pub: Uint8Array): Uint8Array {
+  const long = (n: number) => [0x82, n >> 8, n & 0xff];
+  const oid = [...ML_DSA_OID_PREFIX, ML_DSA[algorithm].oidArc];
+  const algorithmId = [0x30, oid.length, ...oid];
+  const bitString = [0x03, ...long(pub.length + 1), 0x00];
+  return concat(
+    new Uint8Array([0x30, ...long(algorithmId.length + bitString.length + pub.length)]),
+    new Uint8Array([...algorithmId, ...bitString]),
+    pub
+  );
+}
+
 /** Strict DER ECDSA-Sig-Value -> 64-byte r||s, or null with issues recorded. */
 export function derToP1363(der: Uint8Array, issues: string[]): Uint8Array | null {
   const fail = (why: string) => {
@@ -488,6 +548,7 @@ export async function verifyRegistration(
   }
 
   let publicKey: CryptoKey | null = null;
+  let mlDsaPublicKey: Uint8Array | null = null;
   let alg: number | undefined;
   if (authData) {
     parsed = parseAuthenticatorData(authData, issues);
@@ -512,7 +573,11 @@ export async function verifyRegistration(
         : [ES256, -257];
       if (!params.includes(alg))
         issues.push(`credential alg ${alg} is not one the RP offered (${params.join(', ')})`);
-      publicKey = await importCoseKey(parsed.credentialPublicKey, issues);
+      if (parsed.credentialPublicKey.get(COSE_KTY) === COSE_KTY_AKP) {
+        mlDsaPublicKey = readAkpKey(parsed.credentialPublicKey, issues);
+      } else {
+        publicKey = await importCoseKey(parsed.credentialPublicKey, issues);
+      }
     }
 
     // Level 3 convenience accessors must agree with the attestation object.
@@ -528,6 +593,15 @@ export async function verifyRegistration(
       issues.push(`getPublicKeyAlgorithm() is ${algFromMethod}, COSE says ${alg}`);
     }
     const spki = callMethod<ArrayBuffer | null>(response, 'getPublicKey', issues);
+    // §5.2.1.1: getPublicKey() may be null for an algorithm the client does
+    // not know; when present for ML-DSA it must be the RFC 9881 encoding.
+    if (spki && mlDsaPublicKey && alg !== undefined) {
+      if (!isArrayBuffer(spki)) {
+        issues.push('getPublicKey() is not an ArrayBuffer');
+      } else if (!equalBytes(toBytes(spki), mlDsaSpkiFor(alg, mlDsaPublicKey))) {
+        issues.push('getPublicKey() is not the RFC 9881 SubjectPublicKeyInfo of the COSE key');
+      }
+    }
     if (spki !== undefined && publicKey) {
       if (!isArrayBuffer(spki))
         issues.push('getPublicKey() is not an ArrayBuffer (ES256 must be exposed)');
@@ -597,13 +671,16 @@ export async function verifyRegistration(
     checkExtensionResultsJSON(issues, json.clientExtensionResults, results);
   }
 
-  if (issues.length > 0 || !parsed || !publicKey || !rawId || !parsed.credentialPublicKeyBytes) {
+  const hasKey = Boolean(publicKey || mlDsaPublicKey);
+  if (issues.length > 0 || !parsed || !hasKey || !rawId || !parsed.credentialPublicKeyBytes) {
     throw new ConformanceError(issues.length ? issues : ['registration could not be parsed']);
   }
   return {
     id: credential.id,
     rawId,
+    algorithm: alg!,
     publicKey,
+    ...(mlDsaPublicKey && { mlDsaPublicKey }),
     publicKeyCose: parsed.credentialPublicKeyBytes,
     signCount: parsed.signCount,
     uvInitialized: Boolean(parsed.flags & FLAG_UV),
@@ -705,7 +782,16 @@ export async function verifyAuthentication(
 
   const signature = isArrayBuffer(response.signature) ? toBytes(response.signature) : null;
   if (!signature) issues.push('response.signature is not an ArrayBuffer');
-  if (signature && authData && clientDataJSON) {
+  const mlDsa = ML_DSA[record.algorithm];
+  if (signature && authData && clientDataJSON && mlDsa && record.mlDsaPublicKey) {
+    if (signature.length !== mlDsa.sig) {
+      issues.push(`ML-DSA signature is ${signature.length} bytes, not ${mlDsa.sig}`);
+    }
+    const signed = concat(authData, await sha256(clientDataJSON));
+    if (!mlDsa.dsa.verify(signature, signed, record.mlDsaPublicKey)) {
+      issues.push('ML-DSA signature does not verify with the registered public key');
+    }
+  } else if (signature && authData && clientDataJSON && record.publicKey) {
     const p1363 = derToP1363(signature, issues);
     if (p1363) {
       const signed = concat(authData, await sha256(clientDataJSON));
@@ -717,6 +803,8 @@ export async function verifyAuthentication(
       );
       if (!valid) issues.push('signature does not verify with the registered public key');
     }
+  } else if (signature && authData && clientDataJSON) {
+    issues.push(`no registered key of algorithm ${record.algorithm} to verify the signature`);
   }
 
   const results = callMethod<any>(credential, 'getClientExtensionResults', issues);

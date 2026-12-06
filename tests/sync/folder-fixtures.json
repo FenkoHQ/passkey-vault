@@ -1,0 +1,306 @@
+{
+  "about": "Folder and membership merge cases shared by the web, Java and Swift implementations. Each case merges local with remote in both orders. 'folders' lists the winning revision per id (updatedAt and deleted); 'tree' lists the live folders as resolved for display, any order; 'filed' maps 'kind:recordId' to the live folder it resolves to, null for the root. Depth cap 4.",
+  "cases": [
+    {
+      "name": "later rename wins",
+      "local": {
+        "folders": [{ "id": "a", "name": "Old", "parentId": null, "createdAt": 1, "updatedAt": 2 }]
+      },
+      "remote": {
+        "folders": [{ "id": "a", "name": "New", "parentId": null, "createdAt": 1, "updatedAt": 3 }]
+      },
+      "folders": { "a": { "updatedAt": 3, "deleted": false } },
+      "tree": [{ "id": "a", "name": "New", "parentId": null, "depth": 1 }]
+    },
+    {
+      "name": "equal timestamps resolve by canonical order",
+      "local": {
+        "folders": [{ "id": "a", "name": "a", "parentId": null, "createdAt": 1, "updatedAt": 5 }]
+      },
+      "remote": {
+        "folders": [{ "id": "a", "name": "z", "parentId": null, "createdAt": 1, "updatedAt": 5 }]
+      },
+      "folders": { "a": { "updatedAt": 5, "deleted": false } },
+      "tree": [{ "id": "a", "name": "z", "parentId": null, "depth": 1 }]
+    },
+    {
+      "name": "delete beats an older rename",
+      "local": {
+        "folders": [
+          {
+            "id": "a",
+            "name": "A",
+            "parentId": null,
+            "createdAt": 1,
+            "updatedAt": 5,
+            "deleted": true
+          }
+        ]
+      },
+      "remote": {
+        "folders": [
+          { "id": "a", "name": "Renamed", "parentId": null, "createdAt": 1, "updatedAt": 4 }
+        ]
+      },
+      "folders": { "a": { "updatedAt": 5, "deleted": true } },
+      "tree": []
+    },
+    {
+      "name": "a rename after the delete brings the folder back",
+      "local": {
+        "folders": [
+          {
+            "id": "a",
+            "name": "A",
+            "parentId": null,
+            "createdAt": 1,
+            "updatedAt": 5,
+            "deleted": true
+          }
+        ]
+      },
+      "remote": {
+        "folders": [
+          { "id": "a", "name": "Renamed", "parentId": null, "createdAt": 1, "updatedAt": 6 }
+        ]
+      },
+      "folders": { "a": { "updatedAt": 6, "deleted": false } },
+      "tree": [{ "id": "a", "name": "Renamed", "parentId": null, "depth": 1 }]
+    },
+    {
+      "name": "concurrent moves into each other: the later move is cut to the root",
+      "local": {
+        "folders": [
+          { "id": "a", "name": "A", "parentId": "b", "createdAt": 1, "updatedAt": 10 },
+          { "id": "b", "name": "B", "parentId": null, "createdAt": 1, "updatedAt": 1 }
+        ]
+      },
+      "remote": {
+        "folders": [
+          { "id": "a", "name": "A", "parentId": null, "createdAt": 1, "updatedAt": 1 },
+          { "id": "b", "name": "B", "parentId": "a", "createdAt": 1, "updatedAt": 11 }
+        ]
+      },
+      "folders": {
+        "a": { "updatedAt": 10, "deleted": false },
+        "b": { "updatedAt": 11, "deleted": false }
+      },
+      "tree": [
+        { "id": "a", "name": "A", "parentId": "b", "depth": 2 },
+        { "id": "b", "name": "B", "parentId": null, "depth": 1 }
+      ]
+    },
+    {
+      "name": "concurrent moves past the cap lift the deepest folder beside its parent",
+      "local": {
+        "folders": [
+          { "id": "h1", "name": "H1", "parentId": null, "createdAt": 1, "updatedAt": 1 },
+          { "id": "f1", "name": "F1", "parentId": null, "createdAt": 1, "updatedAt": 1 },
+          { "id": "f2", "name": "F2", "parentId": "f1", "createdAt": 1, "updatedAt": 1 },
+          { "id": "g1", "name": "G1", "parentId": "f2", "createdAt": 1, "updatedAt": 2 },
+          { "id": "g2", "name": "G2", "parentId": "g1", "createdAt": 1, "updatedAt": 1 }
+        ]
+      },
+      "remote": {
+        "folders": [
+          { "id": "h1", "name": "H1", "parentId": null, "createdAt": 1, "updatedAt": 1 },
+          { "id": "f1", "name": "F1", "parentId": "h1", "createdAt": 1, "updatedAt": 3 },
+          { "id": "f2", "name": "F2", "parentId": "f1", "createdAt": 1, "updatedAt": 1 },
+          { "id": "g1", "name": "G1", "parentId": null, "createdAt": 1, "updatedAt": 1 },
+          { "id": "g2", "name": "G2", "parentId": "g1", "createdAt": 1, "updatedAt": 1 }
+        ]
+      },
+      "folders": {
+        "h1": { "updatedAt": 1, "deleted": false },
+        "f1": { "updatedAt": 3, "deleted": false },
+        "f2": { "updatedAt": 1, "deleted": false },
+        "g1": { "updatedAt": 2, "deleted": false },
+        "g2": { "updatedAt": 1, "deleted": false }
+      },
+      "tree": [
+        { "id": "h1", "name": "H1", "parentId": null, "depth": 1 },
+        { "id": "f1", "name": "F1", "parentId": "h1", "depth": 2 },
+        { "id": "f2", "name": "F2", "parentId": "f1", "depth": 3 },
+        { "id": "g1", "name": "G1", "parentId": "f2", "depth": 4 },
+        { "id": "g2", "name": "G2", "parentId": "f2", "depth": 4 }
+      ]
+    },
+    {
+      "name": "a record filed in a folder deleted elsewhere resolves to its parent",
+      "local": {
+        "folders": [
+          { "id": "p", "name": "P", "parentId": null, "createdAt": 1, "updatedAt": 1 },
+          { "id": "c", "name": "C", "parentId": "p", "createdAt": 1, "updatedAt": 1 }
+        ],
+        "memberships": [
+          { "recordKind": "passkey", "recordId": "r1", "folderId": "c", "updatedAt": 7 }
+        ]
+      },
+      "remote": {
+        "folders": [
+          { "id": "p", "name": "P", "parentId": null, "createdAt": 1, "updatedAt": 1 },
+          {
+            "id": "c",
+            "name": "C",
+            "parentId": "p",
+            "createdAt": 1,
+            "updatedAt": 6,
+            "deleted": true
+          }
+        ]
+      },
+      "folders": {
+        "p": { "updatedAt": 1, "deleted": false },
+        "c": { "updatedAt": 6, "deleted": true }
+      },
+      "tree": [{ "id": "p", "name": "P", "parentId": null, "depth": 1 }],
+      "filed": { "passkey:r1": "p" }
+    },
+    {
+      "name": "a subfolder under a chain of deleted folders resolves to the nearest live one",
+      "local": {
+        "folders": [
+          { "id": "p", "name": "P", "parentId": null, "createdAt": 1, "updatedAt": 1 },
+          {
+            "id": "c",
+            "name": "C",
+            "parentId": "p",
+            "createdAt": 1,
+            "updatedAt": 2,
+            "deleted": true
+          },
+          {
+            "id": "d",
+            "name": "D",
+            "parentId": "c",
+            "createdAt": 1,
+            "updatedAt": 2,
+            "deleted": true
+          }
+        ]
+      },
+      "remote": {
+        "folders": [{ "id": "e", "name": "E", "parentId": "d", "createdAt": 1, "updatedAt": 1 }]
+      },
+      "folders": {
+        "p": { "updatedAt": 1, "deleted": false },
+        "c": { "updatedAt": 2, "deleted": true },
+        "d": { "updatedAt": 2, "deleted": true },
+        "e": { "updatedAt": 1, "deleted": false }
+      },
+      "tree": [
+        { "id": "p", "name": "P", "parentId": null, "depth": 1 },
+        { "id": "e", "name": "E", "parentId": "p", "depth": 2 }
+      ]
+    },
+    {
+      "name": "a parent not yet received shows the folder at the root",
+      "local": {
+        "folders": [
+          { "id": "e", "name": "E", "parentId": "missing", "createdAt": 1, "updatedAt": 1 }
+        ]
+      },
+      "remote": {},
+      "folders": { "e": { "updatedAt": 1, "deleted": false } },
+      "tree": [{ "id": "e", "name": "E", "parentId": null, "depth": 1 }]
+    },
+    {
+      "name": "malformed entries are dropped, unknown fields kept",
+      "local": {
+        "folders": [
+          { "id": "", "name": "No id", "parentId": null, "createdAt": 1, "updatedAt": 1 },
+          { "id": "x", "name": 7, "parentId": null, "createdAt": 1, "updatedAt": 1 },
+          { "id": "y", "name": "No time", "parentId": null, "createdAt": 1 },
+          {
+            "id": "s",
+            "name": "Self",
+            "parentId": "s",
+            "createdAt": 1,
+            "updatedAt": 1,
+            "chains": ["c1"]
+          }
+        ],
+        "memberships": [
+          { "recordKind": "note", "recordId": "n1", "folderId": "s", "updatedAt": 1 },
+          { "recordKind": "totp", "recordId": "", "folderId": "s", "updatedAt": 1 },
+          { "recordKind": "totp", "recordId": "t1", "folderId": "s", "updatedAt": 1 }
+        ]
+      },
+      "remote": { "folders": "not a list", "memberships": null },
+      "folders": { "s": { "updatedAt": 1, "deleted": false } },
+      "tree": [{ "id": "s", "name": "Self", "parentId": null, "depth": 1 }],
+      "filed": { "totp:t1": "s", "totp:missing": null }
+    },
+    {
+      "name": "later filing wins, and unfiling is a filing at the root",
+      "local": {
+        "folders": [
+          { "id": "a", "name": "A", "parentId": null, "createdAt": 1, "updatedAt": 1 },
+          { "id": "b", "name": "B", "parentId": null, "createdAt": 1, "updatedAt": 1 }
+        ],
+        "memberships": [
+          { "recordKind": "passkey", "recordId": "r1", "folderId": "a", "updatedAt": 5 },
+          { "recordKind": "totp", "recordId": "t1", "folderId": "a", "updatedAt": 5 }
+        ]
+      },
+      "remote": {
+        "memberships": [
+          { "recordKind": "passkey", "recordId": "r1", "folderId": "b", "updatedAt": 6 },
+          { "recordKind": "totp", "recordId": "t1", "folderId": null, "updatedAt": 6 }
+        ]
+      },
+      "folders": {
+        "a": { "updatedAt": 1, "deleted": false },
+        "b": { "updatedAt": 1, "deleted": false }
+      },
+      "tree": [
+        { "id": "a", "name": "A", "parentId": null, "depth": 1 },
+        { "id": "b", "name": "B", "parentId": null, "depth": 1 }
+      ],
+      "filed": { "passkey:r1": "b", "totp:t1": null }
+    },
+    {
+      "name": "equal filing timestamps resolve by canonical order",
+      "local": {
+        "folders": [
+          { "id": "a", "name": "A", "parentId": null, "createdAt": 1, "updatedAt": 1 },
+          { "id": "b", "name": "B", "parentId": null, "createdAt": 1, "updatedAt": 1 }
+        ],
+        "memberships": [
+          { "recordKind": "passkey", "recordId": "r1", "folderId": "a", "updatedAt": 5 }
+        ]
+      },
+      "remote": {
+        "memberships": [
+          { "recordKind": "passkey", "recordId": "r1", "folderId": "b", "updatedAt": 5 }
+        ]
+      },
+      "folders": {
+        "a": { "updatedAt": 1, "deleted": false },
+        "b": { "updatedAt": 1, "deleted": false }
+      },
+      "tree": [
+        { "id": "a", "name": "A", "parentId": null, "depth": 1 },
+        { "id": "b", "name": "B", "parentId": null, "depth": 1 }
+      ],
+      "filed": { "passkey:r1": "b" }
+    },
+    {
+      "name": "the same record id under each kind files separately",
+      "local": {
+        "folders": [{ "id": "a", "name": "A", "parentId": null, "createdAt": 1, "updatedAt": 1 }],
+        "memberships": [
+          { "recordKind": "passkey", "recordId": "same", "folderId": "a", "updatedAt": 1 }
+        ]
+      },
+      "remote": {
+        "memberships": [
+          { "recordKind": "totp", "recordId": "same", "folderId": null, "updatedAt": 9 }
+        ]
+      },
+      "folders": { "a": { "updatedAt": 1, "deleted": false } },
+      "tree": [{ "id": "a", "name": "A", "parentId": null, "depth": 1 }],
+      "filed": { "passkey:same": "a", "totp:same": null }
+    }
+  ]
+}

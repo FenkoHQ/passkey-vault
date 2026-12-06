@@ -83,6 +83,14 @@ describe('removing a sync device', () => {
     expect(await listed()).toEqual(['laptop', 'tablet']);
   });
 
+  it('still counts for the v4 bridge, which it can keep syncing over', async () => {
+    const { SyncService } = jest.requireActual('../src/sync/sync-service');
+    const service = Object.assign(new SyncService(), { deviceId: 'laptop' });
+    await vault.send({ type: 'REMOVE_SYNC_DEVICE', deviceId: 'phone' });
+
+    expect(await service.knownV4Devices()).toEqual(['phone']);
+  });
+
   it('cannot remove this device, which leaves the chain instead', async () => {
     const response = await vault.send({ type: 'REMOVE_SYNC_DEVICE', deviceId: 'laptop' });
 

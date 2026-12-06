@@ -84,6 +84,15 @@ export function recordDeviceSighting(
 }
 
 /**
+ * Devices the user took off the list. They still hold the chain keys and may
+ * still sync on v4, so the v4 bridge keeps waiting for them.
+ */
+export function removedDeviceIds(list: unknown): string[] {
+  const ids = (list as SyncDeviceList | null)?.removedDeviceIds;
+  return Array.isArray(ids) ? ids : [];
+}
+
+/**
  * Take a device off the list and remember not to list it again. This device
  * cannot be removed; leaving the chain is how it goes.
  */

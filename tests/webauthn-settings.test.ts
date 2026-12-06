@@ -43,7 +43,16 @@ describe('normalizeWebAuthnFlags', () => {
       signCounter: 'increment',
       attachment: 'cross-platform',
       aaguid: 'vault',
+      mlDsa: 'on',
     });
+  });
+
+  it('keeps ML-DSA issuance on unless explicitly turned off', () => {
+    expect(normalizeWebAuthnFlags({ mlDsa: 'off' }).mlDsa).toBe('off');
+    expect(normalizeWebAuthnFlags({ mlDsa: false }).mlDsa).toBe('on');
+    expect(normalizeWebAuthnFlags({ mlDsa: 'maybe' }).mlDsa).toBe('on');
+    // Settings saved before the option existed issue ML-DSA when a site prefers it.
+    expect(normalizeWebAuthnFlags({ aaguid: 'zero' }).mlDsa).toBe('on');
   });
 
   it('drops backup state when the credential is not backup eligible', () => {
@@ -60,6 +69,7 @@ describe('normalizeWebAuthnFlags', () => {
       signCounter: 'zero',
       attachment: 'platform',
       aaguid: 'zero',
+      mlDsa: 'off',
     });
 
     expect(flags).toEqual({
@@ -69,6 +79,7 @@ describe('normalizeWebAuthnFlags', () => {
       signCounter: 'zero',
       attachment: 'platform',
       aaguid: 'zero',
+      mlDsa: 'off',
     });
   });
 });
@@ -123,6 +134,7 @@ describe('storage', () => {
         signCounter: 'increment',
         attachment: 'cross-platform',
         aaguid: 'vault',
+        mlDsa: 'on',
       },
     });
     expect(written.attachment).toBe('cross-platform');

@@ -563,3 +563,63 @@ describe('the cleartext seed older builds left in the chain record', () => {
     expect((await restarted.secure.getSyncConfig())?.seedHash).toBe(chainA.seedHash);
   });
 });
+
+describe('the sync journal', () => {
+  const journal = {
+    schema: 1,
+    chainId: chainA.chainId,
+    journal: [{ at: 1, kind: 'epoch-rotated', epoch: 3 }],
+    seen: {},
+    diverged: {},
+    joins: [],
+  };
+
+  async function journalShown(send: Respond): Promise<Reply> {
+    return send({ type: 'GET_SYNC_MONITOR' });
+  }
+
+  it('is kept like the vault through PIN setup, lock, change and removal', async () => {
+    storage.sync_config = { ...chainA };
+    storage.sync_journal = journal;
+    const { send, sync } = await loadBackground();
+    sync.syncMonitor = jest.fn(() => null);
+
+    const plain = await journalShown(send);
+    expect((plain.monitor as { journal: unknown[] }).journal).toEqual(journal.journal);
+
+    // A PIN encrypts it and drops the cleartext copy.
+    await send({ type: 'SETUP_MASTER_PASSWORD', payload: { password: PIN } });
+    expect(storage.sync_journal).toBeUndefined();
+    const sealed = JSON.stringify(storage.passext_encrypted_sync_journal);
+    expect(sealed).toBeDefined();
+    expect(sealed).not.toContain('epoch-rotated');
+    expect(((await journalShown(send)).monitor as { journal: unknown[] }).journal).toHaveLength(1);
+
+    await send({ type: 'LOCK_SECURE_STORAGE' });
+    expect(await journalShown(send)).toMatchObject({ success: true, monitor: null, locked: true });
+
+    await send({ type: 'UNLOCK_SECURE_STORAGE', payload: { password: PIN } });
+    await send({
+      type: 'CHANGE_MASTER_PASSWORD',
+      payload: { currentPassword: PIN, newPassword: '5678' },
+    });
+    expect(await unlocksWith(send, '5678')).toBe(true);
+    expect(((await journalShown(send)).monitor as { journal: unknown[] }).journal).toHaveLength(1);
+
+    await send({ type: 'REMOVE_MASTER_PASSWORD', payload: { currentPassword: '5678' } });
+    expect(storage.passext_encrypted_sync_journal).toBeUndefined();
+    expect(storage.sync_journal).toEqual(journal);
+  });
+
+  it('goes when the device leaves the chain', async () => {
+    storage.sync_config = { ...chainA };
+    const { send, secure } = await loadBackground();
+    await send({ type: 'SETUP_MASTER_PASSWORD', payload: { password: PIN } });
+    await secure.storeSyncJournal(journal);
+    storage.sync_journal = journal;
+
+    expect((await send({ type: 'LEAVE_SYNC_CHAIN' })).success).toBe(true);
+    expect(storage.sync_journal).toBeUndefined();
+    expect(storage.passext_encrypted_sync_journal).toBeUndefined();
+  });
+});
