@@ -172,7 +172,9 @@ import { readEnvelope, UnsupportedBackupError, type SealedBackup } from '../port
     });
 
     if (!response.success) {
-      showStatus(t('importWrongPassword'), 'error');
+      // A backup from a newer version is not a wrong password.
+      const unsupported = response.code === 'UNSUPPORTED_BACKUP';
+      showStatus(t(unsupported ? 'importBackupNewerVersion' : 'importWrongPassword'), 'error');
       return;
     }
 

@@ -92,14 +92,13 @@ import { repairCredentialIds } from '../../../src/sync/credential-ids';
 import {
   buildBackup,
   buildEnvelope,
-  DEFAULT_BACKUP_KDF,
+  checkBackupPassword,
+  MIN_BACKUP_PASSWORD_LENGTH,
   readBackup,
   readEnvelope,
   UnsupportedBackupError,
   type BackupApp,
-  type BackupKdf,
   type BackupVault,
-  type SealedBackup,
 } from '../../../src/porting/backup-format';
 import { isSupportedAlgorithm, passkeyAlgorithm } from '../../../src/utils/algorithms';
 import {
@@ -135,6 +134,7 @@ import {
   parseOtpauth,
   timeRemaining,
 } from '../../../src/crypto/totp';
+import { decryptBackup, encryptBackup } from '../../../src/crypto/backup-crypto';
 
 declare const jsQR:
   | undefined
@@ -815,28 +815,6 @@ function issueHotpCode(id: string): string | null {
   return code;
 }
 
-// Derives with the parameters the backup recorded (v1 always used the default).
-async function deriveBackupKey(
-  password: string,
-  salt: Uint8Array,
-  kdf: BackupKdf
-): Promise<CryptoKey> {
-  const material = await crypto.subtle.importKey(
-    'raw',
-    new TextEncoder().encode(password),
-    'PBKDF2',
-    false,
-    ['deriveKey']
-  );
-  return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt: new Uint8Array(salt), iterations: kdf.iterations, hash: kdf.hash },
-    material,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  );
-}
-
 function canBiometric(): boolean {
   try {
     return window.AndroidBridge?.canUseBiometrics?.() === true;
@@ -902,6 +880,13 @@ async function exportBackup(): Promise<void> {
     setStatus('Backup passwords do not match.', 'bad');
     return;
   }
+  if (password && checkBackupPassword(password)) {
+    setStatus(
+      `Use a backup password of at least ${MIN_BACKUP_PASSWORD_LENGTH} characters, ideally four or more random words.`,
+      'bad'
+    );
+    return;
+  }
   state.exportPassword = '';
   state.exportPasswordConfirm = '';
   if (password) {
@@ -936,36 +921,13 @@ function exportVault(): void {
 }
 
 async function exportEncryptedVault(password: string): Promise<void> {
+  // The same format and KDF as the extension's backups (src/crypto/backup-crypto.ts).
   const plaintext = JSON.stringify(buildBackup(backupVault(), backupApp()));
-  const kdf = DEFAULT_BACKUP_KDF;
-  const salt = crypto.getRandomValues(new Uint8Array(32));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await deriveBackupKey(password, salt, kdf);
-  const encrypted = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
-    key,
-    new TextEncoder().encode(plaintext)
-  );
-  const sealed = {
-    ciphertext: arrayBufferToBase64(encrypted),
-    iv: bytesToBase64(iv),
-    salt: bytesToBase64(salt),
-    kdf,
-  };
+  const sealed = await encryptBackup(plaintext, password);
   const json = JSON.stringify(buildEnvelope(sealed, backupApp()), null, 2);
   copyText(json);
   saveBackupFile(backupFileName('fenko-vault-backup-encrypted'), json);
   setStatus('Encrypted backup copied and saving to file…');
-}
-
-async function openSealedBackup(sealed: SealedBackup, password: string): Promise<unknown> {
-  const key = await deriveBackupKey(password, base64ToBytes(sealed.salt), sealed.kdf);
-  const decrypted = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: base64ToBytes(sealed.iv) },
-    key,
-    base64ToBytes(sealed.ciphertext)
-  );
-  return JSON.parse(new TextDecoder().decode(decrypted));
 }
 
 async function importVault(raw: string): Promise<void> {
@@ -993,8 +955,11 @@ async function importVault(raw: string): Promise<void> {
         return;
       }
       try {
-        payload = await openSealedBackup(sealed, password);
-      } catch {
+        payload = JSON.parse(await decryptBackup(sealed, password));
+      } catch (error) {
+        if (error instanceof UnsupportedBackupError) {
+          throw error;
+        }
         setStatus('Wrong password or corrupted backup.', 'bad');
         return;
       }
@@ -2938,7 +2903,7 @@ function renderTools(): string {
       <div class="panel stack">
         <h2>Backup</h2>
         <h3>Export</h3>
-        <p class="muted">Set a password to export an encrypted backup, or leave it blank to export plain JSON. Exports copy to the clipboard and save to a file you choose.</p>
+        <p class="muted">Set a password of at least ${MIN_BACKUP_PASSWORD_LENGTH} characters to export an encrypted backup, or leave it blank to export plain JSON. Anyone with the file can guess its password offline, so use four or more random words. Exports copy to the clipboard and save to a file you choose.</p>
         <input type="password" id="export-password" placeholder="Backup password (optional)"
           autocomplete="new-password" autocapitalize="off" value="${escapeHtml(state.exportPassword)}" />
         <input type="password" id="export-password-confirm" placeholder="Confirm password"
