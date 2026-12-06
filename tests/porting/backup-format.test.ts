@@ -1,3 +1,5 @@
+import { readFileSync } from 'fs';
+import { join } from 'path';
 import { buildInput, IMPORT_PARSERS, materialize, parseImport } from '../../src/porting/import';
 import { buildExport } from '../../src/porting/export';
 import {
@@ -7,12 +9,17 @@ import {
   readBackup,
   readEnvelope,
   UnsupportedBackupError,
-  type BackupKdf,
+  type Pbkdf2BackupKdf,
 } from '../../src/porting/backup-format';
-import { decryptWithPassword, encryptWithPassword } from '../../src/crypto/encryption';
+import { decryptBackup, encryptBackup } from '../../src/crypto/backup-crypto';
 import { arrayBufferToBase64 } from '../../src/utils/base64';
 
 const PASSWORD = 'correct horse battery';
+
+/** Encrypted exports the released writers produced, frozen. */
+const released = JSON.parse(
+  readFileSync(join(__dirname, '../fixtures/released-backups.json'), 'utf8')
+);
 const EMPTY_VAULT = { passkeys: [], totpEntries: [] };
 const APP = { platform: 'test', version: '0.0.0' };
 
@@ -81,8 +88,8 @@ function v1Android() {
   };
 }
 
-/** Encrypt the way the mobile app does, with WebCrypto rather than noble. */
-async function webCryptoEnvelope(plaintext: string, kdf: BackupKdf = DEFAULT_BACKUP_KDF) {
+/** Encrypt the way 0.13.x and earlier did: PBKDF2, here with WebCrypto as on mobile. */
+async function webCryptoEnvelope(plaintext: string, kdf: Pbkdf2BackupKdf = DEFAULT_BACKUP_KDF) {
   const salt = crypto.getRandomValues(new Uint8Array(32));
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const material = await crypto.subtle.importKey(
@@ -115,11 +122,33 @@ async function webCryptoEnvelope(plaintext: string, kdf: BackupKdf = DEFAULT_BAC
 /** What the import page does: envelope → background decrypt → parse. */
 async function importFile(text: string) {
   const sealed = readEnvelope(JSON.parse(text));
-  const plain = sealed
-    ? await decryptWithPassword(sealed.ciphertext, sealed.iv, sealed.salt, PASSWORD, sealed.kdf)
-    : text;
+  const plain = sealed ? await decryptBackup(sealed, PASSWORD) : text;
   return materialize(parseImport('backup.json', plain), EMPTY_VAULT);
 }
+
+// What 0.13.x runs on the `encryption` record of a v2 envelope, copied
+// verbatim. Null makes its readEnvelope() throw UnsupportedBackupError.
+const v0_13 = {
+  supportedKdf(value: unknown) {
+    const KDF_HASHES = ['SHA-256', 'SHA-512'] as const;
+    const kdf = value as Record<string, unknown> | null;
+    if (!kdf || kdf.kdf !== 'PBKDF2' || kdf.cipher !== 'AES-256-GCM') {
+      return null;
+    }
+    const hash = KDF_HASHES.find((name) => name === kdf.hash);
+    const iterations = kdf.iterations;
+    if (
+      !hash ||
+      typeof iterations !== 'number' ||
+      !Number.isInteger(iterations) ||
+      iterations < 10_000 ||
+      iterations > 10_000_000
+    ) {
+      return null;
+    }
+    return { kdf: 'PBKDF2', hash, iterations, cipher: 'AES-256-GCM' };
+  },
+};
 
 // The checks builds without v2 support run, copied verbatim.
 const v1 = {
@@ -149,17 +178,17 @@ describe('v1 backups keep importing', () => {
   });
 
   it('reads the extension 1.0 encrypted file', async () => {
-    const encrypted = await encryptWithPassword(JSON.stringify(v1Extension()), PASSWORD);
+    const sealed = await webCryptoEnvelope(JSON.stringify(v1Extension()));
     const file = {
       encrypted: true,
       version: '1.0',
       exportedAt: '2026-01-01T00:00:00.000Z',
       passkeyCount: 1,
       totpCount: 1,
-      data: encrypted.data,
-      iv: encrypted.iv,
-      salt: encrypted.salt,
-      algorithm: encrypted.algorithm,
+      data: sealed.ciphertext,
+      iv: sealed.iv,
+      salt: sealed.salt,
+      algorithm: 'AES-256-GCM',
     };
 
     expect(readEnvelope(file)?.kdf).toEqual(DEFAULT_BACKUP_KDF);
@@ -186,6 +215,26 @@ describe('v1 backups keep importing', () => {
   });
 });
 
+describe('backups written by released versions', () => {
+  it.each([
+    ['0.12 (v1, KDF not recorded)', released.extension_0_12],
+    ['0.13 (v2, PBKDF2 recorded)', released.extension_0_13],
+  ])('imports the encrypted export of %s', async (_label, file) => {
+    const sealed = readEnvelope(file);
+    expect(sealed?.kdf).toEqual(DEFAULT_BACKUP_KDF);
+
+    const vault = readBackup(JSON.parse(await decryptBackup(sealed!, released.password)));
+    expect(vault?.passkeys).toEqual([released.passkey]);
+    expect(vault?.totpEntries).toEqual([released.totp]);
+  });
+
+  it('keeps the folders of the 0.13 export', async () => {
+    const sealed = readEnvelope(released.extension_0_13);
+    const vault = readBackup(JSON.parse(await decryptBackup(sealed!, released.password)));
+    expect(vault).toMatchObject(released.folders);
+  });
+});
+
 describe('v2 backups', () => {
   it('round-trips the plain export, algorithm recorded', async () => {
     const file = buildExport('fenko-json', {
@@ -203,11 +252,26 @@ describe('v2 backups', () => {
 
   it('round-trips the encrypted export and records its KDF', async () => {
     const plaintext = JSON.stringify(buildBackup({ passkeys: [passkey()], totpEntries: [] }, APP));
-    const encrypted = await encryptWithPassword(plaintext, PASSWORD);
-    const envelope = buildEnvelope(
-      { ciphertext: encrypted.data, iv: encrypted.iv, salt: encrypted.salt, kdf: encrypted.kdf! },
-      APP
-    );
+    const envelope = buildEnvelope(await encryptBackup(plaintext, PASSWORD), APP);
+
+    // tests/setup.ts lowers N; tests/kdf.test.ts pins the production profile.
+    expect(envelope.formatVersion).toBe(2);
+    expect(envelope.encryption).toEqual({
+      kdf: 'scrypt',
+      N: 1024,
+      r: 8,
+      p: 1,
+      cipher: 'AES-256-GCM',
+      salt: expect.any(String),
+      iv: expect.any(String),
+    });
+    const ready = await importFile(JSON.stringify(envelope));
+    expect(ready.passkeys[0]).toMatchObject({ id: 'Y3JlZC1pZA', algorithm: -7 });
+  });
+
+  it('still imports a 0.13.x envelope, which recorded PBKDF2', async () => {
+    const plaintext = JSON.stringify(buildBackup({ passkeys: [passkey()], totpEntries: [] }, APP));
+    const envelope = buildEnvelope(await webCryptoEnvelope(plaintext), APP);
 
     expect(envelope.encryption).toMatchObject({
       kdf: 'PBKDF2',
@@ -219,8 +283,16 @@ describe('v2 backups', () => {
     expect(ready.passkeys[0]).toMatchObject({ id: 'Y3JlZC1pZA', algorithm: -7 });
   });
 
+  it('is refused by 0.13.x as a newer backup once its key comes from scrypt', async () => {
+    const scrypt = buildEnvelope(await encryptBackup('{}', PASSWORD), APP);
+    const pbkdf2 = buildEnvelope(await webCryptoEnvelope('{}'), APP);
+
+    expect(v0_13.supportedKdf(scrypt.encryption)).toBeNull();
+    expect(v0_13.supportedKdf(pbkdf2.encryption)).toEqual(DEFAULT_BACKUP_KDF);
+  });
+
   it('derives from the recorded KDF, not from defaults', async () => {
-    const kdf: BackupKdf = { ...DEFAULT_BACKUP_KDF, hash: 'SHA-512', iterations: 20000 };
+    const kdf: Pbkdf2BackupKdf = { ...DEFAULT_BACKUP_KDF, hash: 'SHA-512', iterations: 20000 };
     const plaintext = JSON.stringify(buildBackup({ passkeys: [passkey()], totpEntries: [] }, APP));
     const envelope = buildEnvelope(await webCryptoEnvelope(plaintext, kdf), APP);
 
@@ -229,7 +301,9 @@ describe('v2 backups', () => {
 
     const { ciphertext, encryption } = envelope;
     const { iv, salt } = encryption;
-    await expect(decryptWithPassword(ciphertext, iv, salt, PASSWORD)).rejects.toThrow();
+    await expect(
+      decryptBackup({ ciphertext, iv, salt, kdf: DEFAULT_BACKUP_KDF }, PASSWORD)
+    ).rejects.toThrow();
   });
 
   it('decrypts a mobile v2 envelope with the extension crypto', async () => {
@@ -244,13 +318,10 @@ describe('v2 backups', () => {
 
   it('is not recognised by the checks of builds that only know v1', async () => {
     const plain = buildBackup({ passkeys: [passkey()], totpEntries: [TOTP] }, APP);
-    const encrypted = await encryptWithPassword(JSON.stringify(plain), PASSWORD);
-    const envelope = buildEnvelope(
-      { ciphertext: encrypted.data, iv: encrypted.iv, salt: encrypted.salt, kdf: encrypted.kdf! },
-      APP
-    );
+    const envelope = buildEnvelope(await encryptBackup(JSON.stringify(plain), PASSWORD), APP);
+    const pbkdf2Envelope = buildEnvelope(await webCryptoEnvelope(JSON.stringify(plain)), APP);
 
-    for (const doc of [plain, envelope] as Array<Record<string, unknown>>) {
+    for (const doc of [plain, envelope, pbkdf2Envelope] as Array<Record<string, unknown>>) {
       expect(v1.extensionDetect(doc)).toBe(false);
       expect(v1.extensionEncrypted(doc)).toBe(false);
       expect(v1.mobileEncrypted(doc)).toBe(false);
@@ -277,12 +348,8 @@ describe('newer backups are refused', () => {
   });
 
   it('refuses a v3 envelope before asking for a password', async () => {
-    const encrypted = await encryptWithPassword('{}', PASSWORD);
     const v3 = {
-      ...buildEnvelope(
-        { ciphertext: encrypted.data, iv: encrypted.iv, salt: encrypted.salt, kdf: encrypted.kdf! },
-        APP
-      ),
+      ...buildEnvelope(await encryptBackup('{}', PASSWORD), APP),
       formatVersion: 3,
     };
     expect(() => readEnvelope(v3)).toThrow(UnsupportedBackupError);
@@ -300,11 +367,16 @@ describe('newer backups are refused', () => {
       expect(() => readEnvelope({ ...envelope, encryption })).toThrow(UnsupportedBackupError);
     }
     await expect(
-      decryptWithPassword('AAAA', 'AAAA', 'AAAA', PASSWORD, {
-        ...DEFAULT_BACKUP_KDF,
-        iterations: 1e9,
-      })
-    ).rejects.toThrow();
+      decryptBackup(
+        {
+          ciphertext: 'AAAA',
+          iv: 'AAAA',
+          salt: 'AAAA',
+          kdf: { ...DEFAULT_BACKUP_KDF, iterations: 1e9 },
+        },
+        PASSWORD
+      )
+    ).rejects.toThrow(UnsupportedBackupError);
   });
 });
 

@@ -4,7 +4,7 @@ import { sha512 } from '@noble/hashes/sha512';
 import { gcm } from '@noble/ciphers/aes';
 import { randomBytes } from '@noble/hashes/utils';
 import { uint8ArrayToBase64 } from '../utils/base64';
-import { DEFAULT_BACKUP_KDF, supportedKdf, type BackupKdf } from '../porting/backup-format';
+import { DEFAULT_BACKUP_KDF, type Pbkdf2BackupKdf } from '../porting/backup-format';
 
 /**
  * Encryption utilities for Fenko Vault
@@ -16,7 +16,6 @@ export interface EncryptionResult {
   iv: string; // Base64 encoded initialization vector
   salt: string; // Base64 encoded salt
   algorithm: string;
-  kdf?: BackupKdf; // Set by encryptWithPassword, recorded in the backup envelope
 }
 
 export interface EncryptionKey {
@@ -39,7 +38,7 @@ const ENCRYPTION_CONFIG = {
 export async function deriveKey(
   password: string,
   salt?: Uint8Array,
-  kdf: BackupKdf = DEFAULT_BACKUP_KDF
+  kdf: Pbkdf2BackupKdf = DEFAULT_BACKUP_KDF
 ): Promise<EncryptionKey> {
   const keySalt = salt || randomBytes(ENCRYPTION_CONFIG.saltLength);
 
@@ -101,68 +100,6 @@ export async function decrypt(
     return new TextDecoder().decode(decrypted);
   } catch (error) {
     throw new Error('Decryption failed: Invalid data or key');
-  }
-}
-
-/**
- * High-level encryption function that handles key derivation
- */
-export async function encryptWithPassword(
-  data: string,
-  password: string
-): Promise<EncryptionResult> {
-  const { key, salt } = await deriveKey(password);
-  const iv = randomBytes(ENCRYPTION_CONFIG.ivLength);
-
-  const result = await encrypt(data, key, iv);
-  result.salt = uint8ArrayToBase64(salt);
-  result.kdf = DEFAULT_BACKUP_KDF;
-
-  // Securely clear the key from memory
-  key.fill(0);
-
-  return result;
-}
-
-/**
- * High-level decryption function that handles key derivation
- */
-export async function decryptWithPassword(
-  encryptedData: string,
-  iv: string,
-  salt: string,
-  password: string,
-  kdf: unknown = DEFAULT_BACKUP_KDF
-): Promise<string> {
-  try {
-    const params = supportedKdf(kdf);
-    if (!params) {
-      throw new Error('Unsupported key derivation parameters');
-    }
-    const { key } = await deriveKey(
-      password,
-      new Uint8Array(
-        atob(salt)
-          .split('')
-          .map((char) => char.charCodeAt(0))
-      ),
-      params
-    );
-
-    const initVector = new Uint8Array(
-      atob(iv)
-        .split('')
-        .map((char) => char.charCodeAt(0))
-    );
-
-    const result = await decrypt(encryptedData, key, initVector);
-
-    // Securely clear the key from memory
-    key.fill(0);
-
-    return result;
-  } catch (error) {
-    throw new Error(`Failed to decrypt data: ${error.message}`);
   }
 }
 

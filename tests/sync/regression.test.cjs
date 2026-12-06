@@ -5,7 +5,7 @@ const vm = require('node:vm');
 const { webcrypto } = require('node:crypto');
 const esbuild = require('esbuild');
 
-let browserCode, mobileCode, backgroundCode, storageCode;
+let browserCode, mobileCode, backgroundCode, storageCode, kdfCode, backupCode;
 
 const EXTENSION_ORIGIN = 'chrome-extension://fenkovaulttest';
 const POPUP = { id: 'fenkovaulttest', url: `${EXTENSION_ORIGIN}/popup.html` };
@@ -30,7 +30,12 @@ before(async () => {
     return result.outputFiles[0].text;
   }
   browserCode = await bundle('src/sync/sync-service.ts', '');
-  storageCode = await bundle('src/crypto/secure-storage.ts', '\nexport { deriveKeyFromPassword };');
+  storageCode = await bundle('src/crypto/secure-storage.ts', '');
+  kdfCode = await bundle('src/crypto/kdf.ts', '');
+  backupCode = await bundle(
+    'src/crypto/backup-crypto.ts',
+    "\nexport { buildBackup, buildEnvelope, readEnvelope } from '../porting/backup-format';"
+  );
   backgroundCode = await bundle(
     'src/background/background.ts',
     '\nexport { BackgroundService };',
@@ -38,7 +43,7 @@ before(async () => {
   );
   mobileCode = await bundle(
     'android/web/src/app.ts',
-    '\nrender = () => {}; export { AndroidSync, getPasskeys, setPasskeys, getTotpEntries, setTotpEntries, mergeNativeSnapshot, restoreFromBin, getSyncConfig, issueHotpCode, importVault, exportVault, exportEncryptedVault, getFolderState, setFolderState, renderTotpItem, state };',
+    '\nrender = () => {}; export { AndroidSync, getPasskeys, setPasskeys, getTotpEntries, setTotpEntries, mergeNativeSnapshot, restoreFromBin, getSyncConfig, issueHotpCode, importVault, exportBackup, exportVault, exportEncryptedVault, getFolderState, setFolderState, renderTotpItem, state };',
     'void boot().catch'
   );
 });
@@ -67,7 +72,7 @@ function env(code) {
       runtime: { getURL: (path) => `${EXTENSION_ORIGIN}/${path}` },
       storage: {
         local: {
-          get: async (k) => ({ [k]: storage.get(k) }),
+          get: async (keys) => Object.fromEntries([keys].flat().map((k) => [k, storage.get(k)])),
           set: async (o) => Object.entries(o).forEach(([k, v]) => storage.set(k, v)),
         },
       },
@@ -827,7 +832,7 @@ test('large deletion history travels in bounded signed frames and reassembles', 
 });
 
 test('password derivation yields and remains compatible with existing encryption', async () => {
-  const e = env(storageCode);
+  const e = env(kdfCode);
   let derivations = 0;
   e.context.crypto = {
     ...webcrypto,
@@ -840,10 +845,27 @@ test('password derivation yields and remains compatible with existing encryption
     },
   };
   const salt = new Uint8Array(32).fill(7);
-  const key = await e.api.deriveKeyFromPassword('123456', salt);
+  const spec = e.api.legacyKdfSpec(Buffer.from(salt).toString('base64'));
+  const key = await e.api.deriveKey('123456', spec);
   const expected = require('node:crypto').pbkdf2Sync('123456', salt, 100000, 32, 'sha256');
   assert.equal(Buffer.from(key).toString('hex'), expected.toString('hex'));
-  assert.equal(derivations, 1, 'password work must run in asynchronous WebCrypto');
+  assert.equal(derivations, 1, 'legacy password work must run in asynchronous WebCrypto');
+});
+
+test('the default vault and backup KDF matches native scrypt', async () => {
+  const e = env(kdfCode);
+  const spec = e.api.newKdfSpec();
+  assert.deepEqual(JSON.parse(JSON.stringify(spec.params)), { N: 131072, r: 8, p: 1 });
+  assert.equal(spec.kdf, 'scrypt');
+  // A decomposed "é" derives the same key as the composed one (NFC).
+  const key = await e.api.deriveKey('cafe\u0301 passphrase', spec);
+  const expected = require('node:crypto').scryptSync(
+    'caf\u00e9 passphrase',
+    Buffer.from(spec.salt, 'base64'),
+    32,
+    { N: 131072, r: 8, p: 1, maxmem: 256 * 1024 * 1024 }
+  );
+  assert.equal(Buffer.from(key).toString('hex'), expected.toString('hex'));
 });
 
 test('heartbeat cannot restart exhausted delivery; explicit retry can', async () => {
@@ -1019,7 +1041,7 @@ function vaultWorker(shared) {
   const session = shared?.session ?? new Map();
   const alarms = shared?.alarms ?? new Map();
   const area = (map) => ({
-    get: async (k) => ({ [k]: map.get(k) }),
+    get: async (keys) => Object.fromEntries([keys].flat().map((k) => [k, map.get(k)])),
     set: async (o) => Object.entries(o).forEach(([k, v]) => map.set(k, v)),
     remove: async (k) => [].concat(k).forEach((key) => map.delete(key)),
   });
@@ -1531,7 +1553,10 @@ test('mobile v2 exports round-trip, plain and encrypted', async () => {
   assert.equal(plain.app.platform, 'android');
   assert.equal(plain.passkeys, undefined);
   assert.equal(envelope.encrypted, undefined);
-  assert.equal(envelope.encryption.iterations, 100000);
+  assert.deepEqual(
+    { ...envelope.encryption, salt: undefined, iv: undefined },
+    { kdf: 'scrypt', N: 131072, r: 8, p: 1, cipher: 'AES-256-GCM', salt: undefined, iv: undefined }
+  );
 
   for (const file of [plain, envelope]) {
     const target = mobileWithBridge();
@@ -1609,4 +1634,90 @@ test('mobile skips passkeys with an unknown algorithm and keeps the rest', async
   );
   assert.deepEqual(JSON.parse(JSON.stringify(m.api.getPasskeys().map((p) => p.id))), ['p']);
   assert.match(m.toasts.at(-1), /Skipped 1 passkey/);
+});
+
+// Encrypted backups move between the extension and the mobile apps both ways.
+// The mobile side runs app.ts's own export and import; the extension side
+// runs src/crypto/backup-crypto.ts and builds the file the way popup.ts does.
+const TEST_APP = { platform: 'test', version: '0' };
+
+test('a backup encrypted on mobile records scrypt and opens in the extension', async () => {
+  const m = mobileWithBridge();
+  m.api.setPasskeys([backupPasskey]);
+  Object.assign(m.api.state, {
+    exportPassword: 'mobile backup passphrase',
+    exportPasswordConfirm: 'mobile backup passphrase',
+  });
+  await m.api.exportBackup();
+  assert.equal(m.saved.length, 1, m.toasts.at(-1));
+  const [file] = m.saved;
+  assert.equal(file.formatVersion, 2);
+  assert.equal(file.encryption.kdf, 'scrypt');
+  assert.equal(file.encryption.N, 131072);
+
+  // What src/ui/import.ts reads from the file and forwards to DECRYPT_BACKUP.
+  const x = env(backupCode).api;
+  const plain = JSON.parse(await x.decryptBackup(x.readEnvelope(file), 'mobile backup passphrase'));
+  assert.equal(plain.vault.passkeys[0].privateKey, backupPasskey.privateKey);
+});
+
+test('a backup encrypted in the extension imports on mobile', async () => {
+  const x = env(backupCode).api;
+  const plaintext = JSON.stringify(
+    x.buildBackup({ passkeys: [backupPasskey], totpEntries: [] }, TEST_APP)
+  );
+  const file = x.buildEnvelope(
+    await x.encryptBackup(plaintext, 'extension backup words'),
+    TEST_APP
+  );
+  assert.equal(file.encryption.kdf, 'scrypt');
+
+  const m = mobileWithBridge();
+  m.api.state.importPassword = 'extension backup words';
+  await m.api.importVault(JSON.stringify(file));
+  assert.equal(m.api.getPasskeys()[0]?.privateKey, backupPasskey.privateKey, m.toasts.at(-1));
+});
+
+test('mobile imports the encrypted exports the released extension wrote', async () => {
+  const released = JSON.parse(
+    require('node:fs').readFileSync(
+      require('node:path').join(__dirname, '../fixtures/released-backups.json'),
+      'utf8'
+    )
+  );
+  for (const file of [released.extension_0_12, released.extension_0_13]) {
+    const m = mobileWithBridge();
+    m.api.state.importPassword = released.password;
+    await m.api.importVault(JSON.stringify(file));
+    assert.equal(m.api.getPasskeys()[0]?.id, released.passkey.id, m.toasts.at(-1));
+    assert.equal(m.api.getTotpEntries()[0]?.id, released.totp.id);
+  }
+});
+
+test('mobile says a backup from a newer version needs an update, not a password', async () => {
+  const x = env(backupCode).api;
+  const file = x.buildEnvelope(await x.encryptBackup('{}', 'extension backup words'), TEST_APP);
+  const crafted = [
+    { ...file.encryption, kdf: 'argon2id', m: 65536, t: 3 },
+    { ...file.encryption, N: 2 ** 22 },
+  ];
+  for (const encryption of crafted) {
+    const m = mobileWithBridge();
+    m.api.state.importPassword = 'extension backup words';
+    await m.api.importVault(JSON.stringify({ ...file, encryption }));
+    assert.match(m.toasts.at(-1), /newer version/);
+  }
+
+  const m = mobileWithBridge();
+  m.api.state.importPassword = 'not the password';
+  await m.api.importVault(JSON.stringify(file));
+  assert.match(m.toasts.at(-1), /Wrong password/);
+});
+
+test('mobile refuses a backup password under 12 characters', async () => {
+  const m = mobileWithBridge();
+  Object.assign(m.api.state, { exportPassword: 'short pass', exportPasswordConfirm: 'short pass' });
+  await m.api.exportBackup();
+  assert.equal(m.saved.length, 0);
+  assert.match(m.toasts.at(-1), /at least 12 characters/);
 });
