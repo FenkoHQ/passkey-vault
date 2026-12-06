@@ -582,8 +582,10 @@ test('v5 carries folders and key types, and reads early snapshots once the autho
 
 // ── Relays, settling and the end of the bridge ─────────────────────────
 
+// All-zero entropy. BIP39's own test phrase ends in 'about', which this
+// vault's checksum refuses.
 const MNEMONIC =
-  'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+  'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon';
 
 class FakeSocketBase {
   constructor(url) {

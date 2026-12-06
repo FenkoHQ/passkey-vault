@@ -641,6 +641,8 @@ const en: TranslationMap = {
     'Once device approval is on, your recovery phrase alone no longer adds a device or recovers synced data: a new device must be approved from one already approved. If you lose every approved device, only a backup brings your vault back. It cannot be turned off for this chain, and devices on older versions stop syncing.',
   syncApprovalEnable: 'Turn on device approval',
   syncV5DevicesTitle: 'Devices on sync v5',
+  syncAloneWarning:
+    'No other device is on this sync chain. If you joined with a recovery phrase, check its words: a wrong word joins a different, empty chain. Leave sync and join again.',
   syncPeerInSync: 'In sync',
   syncPeerDiverged: 'Not in sync yet',
   syncPeerUnknown: 'Not heard from',
@@ -956,6 +958,8 @@ const ru: TranslationMap = {
     'Once device approval is on, your recovery phrase alone no longer adds a device or recovers synced data: a new device must be approved from one already approved. If you lose every approved device, only a backup brings your vault back. It cannot be turned off for this chain, and devices on older versions stop syncing.',
   syncApprovalEnable: 'Turn on device approval',
   syncV5DevicesTitle: 'Devices on sync v5',
+  syncAloneWarning:
+    'No other device is on this sync chain. If you joined with a recovery phrase, check its words: a wrong word joins a different, empty chain. Leave sync and join again.',
   syncPeerInSync: 'In sync',
   syncPeerDiverged: 'Not in sync yet',
   syncPeerUnknown: 'Not heard from',
@@ -1234,6 +1238,8 @@ const zh_CN: TranslationMap = {
     'Once device approval is on, your recovery phrase alone no longer adds a device or recovers synced data: a new device must be approved from one already approved. If you lose every approved device, only a backup brings your vault back. It cannot be turned off for this chain, and devices on older versions stop syncing.',
   syncApprovalEnable: 'Turn on device approval',
   syncV5DevicesTitle: 'Devices on sync v5',
+  syncAloneWarning:
+    'No other device is on this sync chain. If you joined with a recovery phrase, check its words: a wrong word joins a different, empty chain. Leave sync and join again.',
   syncPeerInSync: 'In sync',
   syncPeerDiverged: 'Not in sync yet',
   syncPeerUnknown: 'Not heard from',
@@ -1508,6 +1514,8 @@ const ar: TranslationMap = {
     'Once device approval is on, your recovery phrase alone no longer adds a device or recovers synced data: a new device must be approved from one already approved. If you lose every approved device, only a backup brings your vault back. It cannot be turned off for this chain, and devices on older versions stop syncing.',
   syncApprovalEnable: 'Turn on device approval',
   syncV5DevicesTitle: 'Devices on sync v5',
+  syncAloneWarning:
+    'No other device is on this sync chain. If you joined with a recovery phrase, check its words: a wrong word joins a different, empty chain. Leave sync and join again.',
   syncPeerInSync: 'In sync',
   syncPeerDiverged: 'Not in sync yet',
   syncPeerUnknown: 'Not heard from',
@@ -1870,6 +1878,8 @@ const fa: TranslationMap = {
     'Once device approval is on, your recovery phrase alone no longer adds a device or recovers synced data: a new device must be approved from one already approved. If you lose every approved device, only a backup brings your vault back. It cannot be turned off for this chain, and devices on older versions stop syncing.',
   syncApprovalEnable: 'Turn on device approval',
   syncV5DevicesTitle: 'Devices on sync v5',
+  syncAloneWarning:
+    'No other device is on this sync chain. If you joined with a recovery phrase, check its words: a wrong word joins a different, empty chain. Leave sync and join again.',
   syncPeerInSync: 'In sync',
   syncPeerDiverged: 'Not in sync yet',
   syncPeerUnknown: 'Not heard from',
@@ -2146,6 +2156,8 @@ const es: TranslationMap = {
     'Once device approval is on, your recovery phrase alone no longer adds a device or recovers synced data: a new device must be approved from one already approved. If you lose every approved device, only a backup brings your vault back. It cannot be turned off for this chain, and devices on older versions stop syncing.',
   syncApprovalEnable: 'Turn on device approval',
   syncV5DevicesTitle: 'Devices on sync v5',
+  syncAloneWarning:
+    'No other device is on this sync chain. If you joined with a recovery phrase, check its words: a wrong word joins a different, empty chain. Leave sync and join again.',
   syncPeerInSync: 'In sync',
   syncPeerDiverged: 'Not in sync yet',
   syncPeerUnknown: 'Not heard from',
@@ -2424,6 +2436,8 @@ const fr: TranslationMap = {
     'Once device approval is on, your recovery phrase alone no longer adds a device or recovers synced data: a new device must be approved from one already approved. If you lose every approved device, only a backup brings your vault back. It cannot be turned off for this chain, and devices on older versions stop syncing.',
   syncApprovalEnable: 'Turn on device approval',
   syncV5DevicesTitle: 'Devices on sync v5',
+  syncAloneWarning:
+    'No other device is on this sync chain. If you joined with a recovery phrase, check its words: a wrong word joins a different, empty chain. Leave sync and join again.',
   syncPeerInSync: 'In sync',
   syncPeerDiverged: 'Not in sync yet',
   syncPeerUnknown: 'Not heard from',

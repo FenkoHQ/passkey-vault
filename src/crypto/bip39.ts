@@ -2152,7 +2152,11 @@ export function validateMnemonic(mnemonic: string): boolean {
       }
     }
 
-    return true;
+    // The last word carries a copy of the first byte's low bits. Encoding the
+    // decoded bytes again gives the same words only when that copy matches,
+    // e.g. a wrong first or last word. Every issued phrase passes.
+    const typed = words.join(' ').toLowerCase();
+    return bytesToMnemonic(mnemonicToBytes(typed), words.length) === typed;
   } catch {
     return false;
   }
