@@ -6,6 +6,8 @@ All notable changes to Passkey Vault are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-07
+
 ### Fixed
 
 - Importing Proton Pass passkeys works in Firefox. In 0.14.0 it failed there
