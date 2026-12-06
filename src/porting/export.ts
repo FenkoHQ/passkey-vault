@@ -11,10 +11,13 @@ import { StoredTotpEntry } from '../crypto/totp-store';
 import { base64ToUint8Array } from '../utils/base64';
 import { backupSourceOf, hasBackupFlags, normalizeBackupFlags } from '../sync/backup-flags';
 import { buildOtpauthUri } from './otpauth';
+import { buildBackup, type BackupApp } from './backup-format';
 import { buildCxf } from './formats/cxf';
 import { passkeysToCsv, totpToCsv } from './formats/fenko';
 import { PortableOtp, PortablePasskey } from './types';
 import { StoredPasskeyRecord } from './import';
+import { ES256, passkeyAlgorithm } from '../utils/algorithms';
+import type { FolderState } from '../sync/folders';
 
 const JSON_MIME = 'application/json';
 const CSV_MIME = 'text/csv';
@@ -27,12 +30,16 @@ export type ExportFormat = 'fenko-json' | 'cxf' | 'otpauth-txt' | 'totp-csv' | '
 export interface VaultSnapshot {
   passkeys: StoredPasskeyRecord[];
   totpEntries: StoredTotpEntry[];
+  /** Only the Fenko backup carries folders; other formats have nowhere to put them. */
+  folders?: FolderState;
 }
 
 export interface ExportFile {
   fileName: string;
   mimeType: string;
   content: string;
+  /** Passkeys left out because the format cannot carry their key type. */
+  skippedPasskeys: number;
 }
 
 export interface ExportFormatInfo {
@@ -107,13 +114,36 @@ export function toPortablePasskey(record: StoredPasskeyRecord): PortablePasskey 
   };
 }
 
+/** Provenance recorded in a Fenko backup written by the extension. */
+export function exporterApp(): BackupApp {
+  const manifest = typeof chrome === 'undefined' ? undefined : chrome.runtime?.getManifest?.();
+  return { platform: 'browser-extension', version: manifest?.version || 'unknown' };
+}
+
 function dateStamp(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
+/** Formats that carry a bare private key with no key type. */
+const KEY_ONLY_FORMATS: ExportFormat[] = ['cxf', 'passkey-csv'];
+
 export function buildExport(format: ExportFormat, vault: VaultSnapshot): ExportFile {
+  // CXF and the passkey CSV hold a private key with no key type, and the apps
+  // that read them take P-256 only, so only ES256 passkeys go in. The Fenko
+  // backup carries every record with its algorithm.
+  const records = vault.passkeys || [];
+  const portable = records.filter((record) => passkeyAlgorithm(record) === ES256);
+  const skippedPasskeys = KEY_ONLY_FORMATS.includes(format) ? records.length - portable.length : 0;
+
+  return { ...buildFile(format, vault, portable.map(toPortablePasskey)), skippedPasskeys };
+}
+
+function buildFile(
+  format: ExportFormat,
+  vault: VaultSnapshot,
+  passkeys: PortablePasskey[]
+): Omit<ExportFile, 'skippedPasskeys'> {
   const otp = (vault.totpEntries || []).map(toPortableOtp);
-  const passkeys = (vault.passkeys || []).map(toPortablePasskey);
   const stamp = dateStamp();
 
   switch (format) {
@@ -160,13 +190,10 @@ export function buildExport(format: ExportFormat, vault: VaultSnapshot): ExportF
         fileName: `fenko-vault-export-${stamp}.json`,
         mimeType: JSON_MIME,
         content: JSON.stringify(
-          {
-            version: '1.0',
-            exportType: 'full',
-            exportedAt: new Date().toISOString(),
-            passkeys: vault.passkeys,
-            totpEntries: vault.totpEntries,
-          },
+          buildBackup(
+            { passkeys: vault.passkeys, totpEntries: vault.totpEntries, ...vault.folders },
+            exporterApp()
+          ),
           null,
           2
         ),

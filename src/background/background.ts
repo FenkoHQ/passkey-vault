@@ -3,9 +3,38 @@ import {
   restoreRecord,
   mergeRecords,
   mergeDeletions,
+  vaultDigest,
   SYNC_DELETIONS_KEY,
+  type RecordOrder,
   type SyncDeletion,
 } from '../sync/merge';
+import { SyncAction, type VaultContentsV5 } from '../sync/sync-session';
+import { stampEdit } from '../sync/hlc';
+import {
+  ChainOrigin,
+  SYNC_STATE_KEY,
+  createSyncState,
+  describeSync,
+  readSyncState,
+  syncStateKey,
+  type SyncStateV5,
+} from '../sync/sync-state';
+import {
+  ChainRole,
+  SHARES_STORAGE_KEY,
+  bindCollection,
+  chainSet,
+  collectionChains,
+  forgetChain,
+  readExtraChains,
+  readShares,
+  scopeIncoming,
+  scopeOutgoing,
+  type ChainSet,
+  type ExtraChain,
+  type ShareState,
+} from '../sync/chains';
+import { CHAIN_SEEDS_KEY, loadChainSeeds, saveChainSeeds } from '../crypto/chain-seed-store';
 import { repairCredentialIds, toBase64Url } from '../sync/credential-ids';
 import {
   generateMnemonic,
@@ -14,6 +43,7 @@ import {
   deriveEd25519Keypair,
 } from '../crypto/bip39';
 import {
+  SyncService,
   syncService,
   type SyncPasskey,
   type SyncTotpEntry,
@@ -31,12 +61,11 @@ import { arrayBufferToBase64, arrayBufferToBase64URL, base64urlToBase64 } from '
 import {
   createAuthenticatorData,
   createAttestationObjectNone,
-  convertP1363ToDER,
   ANONYMOUS_AAGUID,
   PASSKEY_VAULT_AAGUID,
-  COSE_ALG_ES256,
   type AuthenticatorDataOptions,
 } from './cbor';
+import { generatePasskeyKey, signWithPasskey } from './passkey-keys';
 import {
   ensureBackupFlagsSnapshot,
   loadBackupFlagsSnapshot,
@@ -59,7 +88,7 @@ import {
 } from '../sync/backup-flags';
 import { verifyRelatedOrigin } from './related-origins';
 import { serializeClientData } from './client-data';
-import { acceptsEs256 } from '../utils/algorithms';
+import { isSupportedAlgorithm, passkeyAlgorithm, pickAlgorithm } from '../utils/algorithms';
 import { isRpIdValidForHost } from '../utils/rp-id';
 import { hasStringId, wellFormedRecords } from '../utils/records';
 import { DIALOG_MESSAGES, isVaultDialogSender } from '../utils/vault-dialog';
@@ -89,11 +118,31 @@ import {
   TOTP_STORAGE_KEY,
   type StoredTotpEntry,
 } from '../crypto/totp-store';
+import { loadFolders, saveFolders } from '../crypto/folder-store';
+import { deleteSyncJournal, loadSyncJournal, saveSyncJournal } from '../crypto/journal-store';
+import { SYNC_JOURNAL_KEY, SyncMonitor } from '../sync/sync-monitor';
+import {
+  createFolder,
+  deleteFolder,
+  fileRecord,
+  mergeFolderState,
+  moveFolder,
+  readFolderState,
+  renameFolder,
+  restoreFolders,
+  FolderError,
+  FolderErrorCode,
+  FOLDERS_STORAGE_KEY,
+  type FolderState,
+} from '../sync/folders';
 
 const PASSKEY_STORAGE_KEY = 'passkeys';
 const SYNC_CONFIG_KEY = 'sync_config';
 const SYNC_DEVICES_KEY = 'sync_devices';
 const SYNC_STATUS_KEY = 'sync_status';
+// Extra chains beside the default one (see sync/chains.ts); their seeds live apart.
+const SYNC_CHAINS_KEY = 'sync_chains';
+const EMPTY_FOLDERS: FolderState = { folders: [], memberships: [] };
 const UPGRADE_BACKUP_REQUIRED_KEY = 'upgrade_backup_required_0_9_5';
 /** How long a page may take back a passkey it stopped waiting for. */
 const REGISTRATION_UNDO_MS = 10 * 60 * 1000;
@@ -141,6 +190,7 @@ interface StoredPasskey extends BackupFields {
   updatedAt?: number;
   counter: number;
   prfKey?: string;
+  algorithm?: number; // COSE id; absent on records older than the field, meaning ES256
   // Fields from STORE_PASSKEY path (external passkeys)
   rawId?: string;
   response?: Record<string, unknown>;
@@ -356,6 +406,10 @@ class BackgroundService {
   }
   private syncStatus: SyncStatus;
   private syncStatusLoaded: Promise<void>;
+  /** One sync service per extra chain, by chain id; the default chain uses syncService. */
+  private extraSyncs = new Map<string, SyncService>();
+  /** When each extra chain last had a snapshot accepted by a relay. */
+  private extraPublished = new Map<string, number>();
 
   constructor() {
     this.isInitialized = false;
@@ -373,7 +427,10 @@ class BackgroundService {
     // MV3: listeners must be attached synchronously at SW wake, before any
     // await — otherwise the first message after a cold start is dropped with
     // "Could not establish connection. Receiving end does not exist."
-    secureStorage.onAutoLock = () => void syncService.disconnect();
+    secureStorage.onAutoLock = () => {
+      void syncService.disconnect();
+      void this.stopExtraSyncs();
+    };
     // Messages wait for this, so a worker restarted by a request answers it
     // with the unlock the previous worker held.
     this.sessionRestored = secureStorage.restoreSession().catch((error) => {
@@ -455,6 +512,18 @@ class BackgroundService {
       await secureStorage.storeTotpEntries(totpEntries as unknown as Record<string, unknown>[]);
     }
 
+    const foldersResult = await chrome.storage.local.get(FOLDERS_STORAGE_KEY);
+    if (foldersResult[FOLDERS_STORAGE_KEY] !== undefined) {
+      await secureStorage.storeFolders(
+        readFolderState(foldersResult[FOLDERS_STORAGE_KEY]) as unknown as Record<string, unknown>
+      );
+    }
+
+    const journal = (await chrome.storage.local.get(SYNC_JOURNAL_KEY))[SYNC_JOURNAL_KEY];
+    if (journal) {
+      await secureStorage.storeSyncJournal(journal);
+    }
+
     if (passkeys.length > 0 || totpEntries.length > 0) {
       logger.info(
         `Reconciled secure storage from raw (${passkeys.length} passkeys, ${totpEntries.length} TOTP)`
@@ -480,12 +549,18 @@ class BackgroundService {
     const raw = await chrome.storage.local.get([
       PASSKEY_STORAGE_KEY,
       TOTP_STORAGE_KEY,
+      FOLDERS_STORAGE_KEY,
+      SYNC_JOURNAL_KEY,
       SYNC_CONFIG_KEY,
+      CHAIN_SEEDS_KEY,
     ]);
     const rawConfig = raw[SYNC_CONFIG_KEY] as SyncConfig | undefined;
     const hasLegacyState =
       raw[PASSKEY_STORAGE_KEY] !== undefined ||
       raw[TOTP_STORAGE_KEY] !== undefined ||
+      raw[FOLDERS_STORAGE_KEY] !== undefined ||
+      raw[SYNC_JOURNAL_KEY] !== undefined ||
+      raw[CHAIN_SEEDS_KEY] !== undefined ||
       Boolean(rawConfig?.seedHash);
     if (!hasLegacyState) return;
 
@@ -512,6 +587,21 @@ class BackgroundService {
       >[]);
     }
 
+    // Only a PIN removal interrupted before its last step leaves raw folders.
+    if (raw[FOLDERS_STORAGE_KEY] !== undefined) {
+      const merged = mergeFolderState(await secureStorage.getFolders(), raw[FOLDERS_STORAGE_KEY]);
+      await secureStorage.storeFolders(merged as unknown as Record<string, unknown>);
+    }
+    if (raw[SYNC_JOURNAL_KEY]) {
+      await secureStorage.storeSyncJournal(raw[SYNC_JOURNAL_KEY]);
+    }
+    if (raw[CHAIN_SEEDS_KEY]) {
+      await secureStorage.storeChainSeeds({
+        ...raw[CHAIN_SEEDS_KEY],
+        ...(await secureStorage.getChainSeeds()),
+      });
+    }
+
     if (rawConfig?.seedHash) {
       await secureStorage.storeSyncConfig({
         chainId: rawConfig.chainId || '',
@@ -525,7 +615,13 @@ class BackgroundService {
       await chrome.storage.local.set({ [SYNC_CONFIG_KEY]: publicConfig });
     }
 
-    await chrome.storage.local.remove([PASSKEY_STORAGE_KEY, TOTP_STORAGE_KEY]);
+    await chrome.storage.local.remove([
+      PASSKEY_STORAGE_KEY,
+      TOTP_STORAGE_KEY,
+      FOLDERS_STORAGE_KEY,
+      SYNC_JOURNAL_KEY,
+      CHAIN_SEEDS_KEY,
+    ]);
     logger.info(
       `Migrated legacy cleartext vault into the encrypted store ` +
         `(${rawPasskeys.length} passkeys, ${rawTotp.length} TOTP); cleartext copies removed`
@@ -667,6 +763,7 @@ class BackgroundService {
         });
         logger.info('Sync service started');
       }
+      await this.startExtraSyncs();
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
       logger.error('Failed to start sync service:', error);
@@ -711,13 +808,192 @@ class BackgroundService {
     };
   }
 
-  private syncVaultAdapter(): SyncVaultAdapter {
-    return {
-      getSnapshot: () => this.withVault(() => this.readVaultSnapshot()),
-      onPublished: (snapshot) =>
+  /** Merge records and deletions from a peer. Callers hold the vault lock. */
+  private async mergeVaultRecords(
+    remotePasskeys: SyncPasskey[],
+    remoteTotpEntries: SyncTotpEntry[],
+    remoteDeletions: SyncDeletion[],
+    order?: RecordOrder
+  ): Promise<void> {
+    // A peer on another build or platform can send a damaged record;
+    // it must not stop the rest of its snapshot from merging.
+    remotePasskeys = wellFormedRecords(remotePasskeys).filter(hasStringId);
+    remoteTotpEntries = wellFormedRecords(remoteTotpEntries).filter(hasStringId);
+    const deletions = mergeDeletions(await this.loadDeletions(), remoteDeletions);
+    // Persist deletion records first, so interrupted merges cannot resurrect entries.
+    await chrome.storage.local.set({ [SYNC_DELETIONS_KEY]: deletions });
+    await this.savePasskeys(
+      mergeRecords(
+        await this.loadPasskeys(StorageActivity.Maintenance),
+        remotePasskeys as StoredPasskey[],
+        deletions,
+        'passkey',
+        order
+      ),
+      StorageActivity.Maintenance
+    );
+    await saveTotpEntries(
+      mergeRecords(
+        await loadTotpEntries(StorageActivity.Maintenance),
+        remoteTotpEntries,
+        deletions,
+        'totp',
+        order
+      ),
+      StorageActivity.Maintenance
+    );
+    await this.repairStoredCredentialIds();
+  }
+
+  // ==================== CHAINS ====================
+  // The default chain is the one in sync_config; extra chains are listed in
+  // sync_chains. Each chain carries only its scope of the vault (sync/chains.ts).
+
+  private async loadExtraChains(): Promise<ExtraChain[]> {
+    return readExtraChains((await chrome.storage.local.get(SYNC_CHAINS_KEY))[SYNC_CHAINS_KEY]);
+  }
+
+  /** The chains this device is on. A single-chain config reads as the default alone. */
+  private async currentChains(): Promise<ChainSet> {
+    const stored = await chrome.storage.local.get([SYNC_CONFIG_KEY, SYNC_CHAINS_KEY]);
+    const config = stored[SYNC_CONFIG_KEY] as SyncConfig | undefined;
+    const defaultId = config?.enabled && config.chainId ? config.chainId : null;
+    return chainSet(defaultId, readExtraChains(stored[SYNC_CHAINS_KEY]));
+  }
+
+  private async loadShares(): Promise<ShareState> {
+    return readShares((await chrome.storage.local.get(SHARES_STORAGE_KEY))[SHARES_STORAGE_KEY]);
+  }
+
+  private async saveShares(next: ShareState, previous: ShareState): Promise<void> {
+    if (JSON.stringify(next) !== JSON.stringify(previous)) {
+      await chrome.storage.local.set({ [SHARES_STORAGE_KEY]: next });
+    }
+  }
+
+  /** What `chainId` carries, as a v5 snapshot. Callers hold the vault lock. */
+  private async chainContents(chainId: string): Promise<VaultContentsV5> {
+    const vault = {
+      ...(await this.readVaultSnapshot()),
+      folders: await loadFolders(StorageActivity.Maintenance),
+    };
+    const shares = await this.loadShares();
+    const out = scopeOutgoing(vault, shares, await this.currentChains(), chainId);
+    await this.saveShares(out.shares, shares);
+    return out.contents as VaultContentsV5;
+  }
+
+  /** Merge a snapshot from `chainId`, within what that chain may change here. Callers hold the vault lock. */
+  private async mergeChainContents(
+    chainId: string,
+    remote: VaultContentsV5,
+    order?: RecordOrder
+  ): Promise<void> {
+    const shares = await this.loadShares();
+    const local = {
+      passkeys: await this.loadPasskeys(StorageActivity.Maintenance),
+      totpEntries: await loadTotpEntries(StorageActivity.Maintenance),
+      folders: await loadFolders(StorageActivity.Maintenance),
+    };
+    const incoming = {
+      ...remote,
+      passkeys: wellFormedRecords(remote.passkeys).filter(hasStringId),
+      totpEntries: wellFormedRecords(remote.totpEntries).filter(hasStringId),
+      deletions: Array.isArray(remote.deletions) ? remote.deletions : [],
+    };
+    const scoped = scopeIncoming(local, incoming, shares, await this.currentChains(), chainId);
+    await this.saveShares(scoped.shares, shares);
+    await this.mergeVaultRecords(
+      scoped.passkeys as SyncPasskey[],
+      scoped.totpEntries as SyncTotpEntry[],
+      scoped.deletions,
+      order
+    );
+    if (scoped.folders.folders.length > 0 || scoped.folders.memberships.length > 0) {
+      const merged = mergeFolderState(
+        await loadFolders(StorageActivity.Maintenance),
+        scoped.folders
+      );
+      await saveFolders(merged, StorageActivity.Maintenance);
+    }
+
+    // Unshared from this chain and carried by no other: drop the local copy, not delete it.
+    if (scoped.drop.length > 0) {
+      const dropped = new Set(scoped.drop.map((item) => `${item.kind}:${item.id}`));
+      const passkeys = await this.loadPasskeys(StorageActivity.Maintenance);
+      await this.savePasskeys(
+        passkeys.filter((record) => !dropped.has(`passkey:${record.id}`)),
+        StorageActivity.Maintenance
+      );
+      const totpEntries = await loadTotpEntries(StorageActivity.Maintenance);
+      await saveTotpEntries(
+        totpEntries.filter((entry) => !dropped.has(`totp:${entry.id}`)),
+        StorageActivity.Maintenance
+      );
+    }
+    // Bridged collections move on to the other chains.
+    this.nudgeChains(chainId);
+  }
+
+  /** Republish on every running chain but `except`; each skips an unchanged snapshot. */
+  private nudgeChains(except?: string): void {
+    for (const service of [syncService, ...this.extraSyncs.values()]) {
+      const status = service.getStatus();
+      if (!status.connected || status.chainId === except) {
+        continue;
+      }
+      void service
+        .broadcastPasskeyUpdate([], [])
+        .catch((error) => logger.error('Failed to republish a chain:', error));
+    }
+  }
+
+  /**
+   * Vault access for one chain's sync service: the default chain when
+   * `extraChainId` is absent. v4 (default chain only) and v5 both see only
+   * what the chain carries.
+   */
+  private syncVaultAdapter(extraChainId?: string): SyncVaultAdapter {
+    const chainOf = async (): Promise<string | null> =>
+      extraChainId ?? (await this.currentChains()).defaultId;
+    const contents = async (): Promise<VaultContentsV5> => {
+      const chainId = await chainOf();
+      if (chainId) {
+        return this.chainContents(chainId);
+      }
+      const folders = await loadFolders(StorageActivity.Maintenance);
+      return { ...(await this.readVaultSnapshot()), folders } as VaultContentsV5;
+    };
+    const merge = async (remote: VaultContentsV5, order?: RecordOrder) => {
+      const chainId = await chainOf();
+      if (chainId) {
+        return this.mergeChainContents(chainId, remote, order);
+      }
+      await this.mergeVaultRecords(
+        remote.passkeys as SyncPasskey[],
+        remote.totpEntries as SyncTotpEntry[],
+        remote.deletions,
+        order
+      );
+    };
+    const snapshot = async () => {
+      const { passkeys, totpEntries, deletions } = await contents();
+      return {
+        passkeys: passkeys as SyncPasskey[],
+        totpEntries: totpEntries as SyncTotpEntry[],
+        deletions,
+      };
+    };
+
+    const adapter: SyncVaultAdapter = {
+      getSnapshot: () => this.withVault(snapshot),
+      onPublished: (published) =>
         this.withVault(async () => {
-          const current = await this.readVaultSnapshot();
-          if (JSON.stringify(current) !== JSON.stringify(snapshot)) {
+          if (JSON.stringify(await snapshot()) !== JSON.stringify(published)) {
+            return;
+          }
+          if (extraChainId) {
+            this.extraPublished.set(extraChainId, Date.now());
             return;
           }
           // A relay accepted the snapshot, also when the socket reconnected
@@ -725,42 +1001,36 @@ class BackgroundService {
           await this.updateSyncStatus({
             lastSyncSuccess: Date.now(),
             pendingChanges: 0,
-            syncedPasskeyCount: current.passkeys.length,
+            syncedPasskeyCount: published.passkeys.length,
             connectionStatus: 'connected',
             lastError: null,
           });
         }),
-      mergeRemote: (remotePasskeys, remoteTotpEntries, sourceDeviceId, remoteDeletions = []) =>
+      mergeRemote: (
+        remotePasskeys,
+        remoteTotpEntries,
+        sourceDeviceId,
+        remoteDeletions = [],
+        order
+      ) =>
         this.withVault(async () => {
           void sourceDeviceId;
-          // A peer on another build or platform can send a damaged record;
-          // it must not stop the rest of its snapshot from merging.
-          remotePasskeys = wellFormedRecords(remotePasskeys).filter(hasStringId);
-          remoteTotpEntries = wellFormedRecords(remoteTotpEntries).filter(hasStringId);
-          const deletions = mergeDeletions(await this.loadDeletions(), remoteDeletions);
-          // Persist deletion records first, so interrupted merges cannot resurrect entries.
-          await chrome.storage.local.set({ [SYNC_DELETIONS_KEY]: deletions });
-          await this.savePasskeys(
-            mergeRecords(
-              await this.loadPasskeys(StorageActivity.Maintenance),
-              remotePasskeys as StoredPasskey[],
-              deletions,
-              'passkey'
-            ),
-            StorageActivity.Maintenance
-          );
-          await saveTotpEntries(
-            mergeRecords(
-              await loadTotpEntries(StorageActivity.Maintenance),
-              remoteTotpEntries,
-              deletions,
-              'totp'
-            ),
-            StorageActivity.Maintenance
-          );
-          await this.repairStoredCredentialIds();
+          const remote = {
+            passkeys: remotePasskeys,
+            totpEntries: remoteTotpEntries,
+            deletions: remoteDeletions,
+            folders: EMPTY_FOLDERS,
+          };
+          await merge(remote as VaultContentsV5, order);
         }),
+      contents: () => this.withVault(contents),
+      mergeContents: (remote, from, order) => this.withVault(() => merge(remote, order)),
     };
+    if (!extraChainId) {
+      adapter.loadJournal = () => loadSyncJournal();
+      adapter.saveJournal = (record) => this.withVault(() => saveSyncJournal(record));
+    }
+    return adapter;
   }
 
   private setupMessageHandlers(): void {
@@ -833,6 +1103,9 @@ class BackgroundService {
       'FACTORY_RESET',
       'CHANGE_MASTER_PASSWORD',
       'REMOVE_MASTER_PASSWORD',
+      'LIST_FOLDERS',
+      'EDIT_FOLDERS',
+      'SYNC_V5_ACTION',
     ]);
     const upgradeBlockedTypes = new Set([
       'CREATE_PASSKEY',
@@ -887,6 +1160,7 @@ class BackgroundService {
       'NEXT_HOTP_CODE',
       'IMPORT_VAULT',
       'CLEAR_VAULT',
+      'EDIT_FOLDERS',
       'FACTORY_RESET',
       'SETUP_MASTER_PASSWORD',
       'LOCK_SECURE_STORAGE',
@@ -942,6 +1216,10 @@ class BackgroundService {
         return this.handleExportVault();
       case 'CLEAR_VAULT':
         return this.handleClearVault();
+      case 'LIST_FOLDERS':
+        return this.handleListFolders();
+      case 'EDIT_FOLDERS':
+        return this.handleEditFolders(payload || {});
       case 'FACTORY_RESET':
         return this.handleFactoryReset();
       case 'GET_UPGRADE_BACKUP_STATUS':
@@ -950,7 +1228,7 @@ class BackgroundService {
         return this.handleCompleteUpgradeBackup();
       case 'DECRYPT_BACKUP':
         return this.handleDecryptBackup(
-          payload as { data: string; iv: string; salt: string; password: string }
+          payload as { data: string; iv: string; salt: string; password: string; kdf?: unknown }
         );
       case 'ACTIVATE_UI':
         return { success: true, message: 'Activate UI placeholder' };
@@ -960,12 +1238,30 @@ class BackgroundService {
         return this.joinSyncChain(message.deviceName || '', message.mnemonic || '');
       case 'LEAVE_SYNC_CHAIN':
         return this.leaveSyncChain();
+      case 'GET_SYNC_CHAINS':
+        return this.getSyncChains();
+      case 'CREATE_EXTRA_CHAIN':
+        return this.addExtraChain(payload || {}, ChainOrigin.Created);
+      case 'JOIN_EXTRA_CHAIN':
+        return this.addExtraChain(payload || {}, ChainOrigin.Joined);
+      case 'LEAVE_EXTRA_CHAIN':
+        return this.leaveExtraChain(payload || {});
+      case 'BIND_COLLECTION':
+        return this.bindCollectionTo(payload || {});
       case 'GET_SYNC_CHAIN_INFO':
         return this.getSyncChainInfo();
       case 'REMOVE_SYNC_DEVICE':
         return this.removeSyncDevice(message.deviceId || '');
       case 'GET_SYNC_STATUS':
         return this.getSyncStatus();
+      case 'GET_SYNC_V5_INFO':
+        return this.getSyncV5Info();
+      case 'SYNC_V5_ACTION':
+        return this.syncV5Action(payload || {});
+      case 'GET_SYNC_MONITOR':
+        return this.getSyncMonitor();
+      case 'DISMISS_SYNC_ALERTS':
+        return this.dismissSyncAlerts();
       case 'TRIGGER_SYNC':
         return this.handleTriggerSync();
       case 'GET_SYNC_DEBUG_INFO':
@@ -1072,7 +1368,9 @@ class BackgroundService {
 
       // The content script hands these to the browser; refuse here too rather
       // than mint a key type the relying party did not offer.
-      if (!acceptsEs256(options?.pubKeyCredParams)) {
+      const flagSettings = await loadWebAuthnFlags();
+      const algorithm = pickAlgorithm(options?.pubKeyCredParams, flagSettings.mlDsa);
+      if (algorithm === null) {
         return {
           success: false,
           error: 'None of the requested algorithms is supported',
@@ -1114,20 +1412,7 @@ class BackgroundService {
       crypto.getRandomValues(credentialId);
       const credentialIdBase64 = arrayBufferToBase64URL(credentialId.buffer as ArrayBuffer);
 
-      const keyPair = await crypto.subtle.generateKey(
-        { name: 'ECDSA', namedCurve: 'P-256' },
-        true,
-        ['sign', 'verify']
-      );
-
-      const privateKeyExport = await crypto.subtle.exportKey('pkcs8', keyPair.privateKey);
-      const privateKeyBase64 = arrayBufferToBase64(privateKeyExport);
-
-      const publicKeyRaw = await crypto.subtle.exportKey('raw', keyPair.publicKey);
-      const publicKeyBase64 = arrayBufferToBase64(publicKeyRaw);
-
-      // SPKI DER for AuthenticatorAttestationResponse.getPublicKey()
-      const publicKeySpki = await crypto.subtle.exportKey('spki', keyPair.publicKey);
+      const key = await generatePasskeyKey(algorithm);
 
       const prfKeyBytes = crypto.getRandomValues(new Uint8Array(32));
       const prfKeyBase64 = arrayBufferToBase64URL(prfKeyBytes.buffer);
@@ -1151,7 +1436,6 @@ class BackgroundService {
         })
       );
 
-      const flagSettings = await loadWebAuthnFlags();
       // Fixed for the life of the credential: the site may store BE and
       // reject any later sign-in that disagrees.
       const backupFlags = normalizeBackupFlags(
@@ -1161,11 +1445,11 @@ class BackgroundService {
       const authenticatorData = await createAuthenticatorData(
         rpId,
         credentialId,
-        publicKeyRaw,
+        null,
         true,
         0,
         null,
-        toAuthenticatorDataOptions(flagSettings, backupFlags)
+        { ...toAuthenticatorDataOptions(flagSettings, backupFlags), cosePublicKey: key.cose }
       );
 
       const attestationObject = createAttestationObjectNone(authenticatorData);
@@ -1189,11 +1473,12 @@ class BackgroundService {
           name: (user?.name as string) || '',
           displayName: (user?.displayName as string) || '',
         },
-        privateKey: privateKeyBase64,
-        publicKey: publicKeyBase64,
+        privateKey: key.privateKey,
+        publicKey: key.publicKey,
         createdAt: Date.now(),
         counter: 0,
         prfKey: prfKeyBase64,
+        algorithm: key.algorithm,
         ...withBackupFlags({}, backupFlags, 'created'),
       });
 
@@ -1225,8 +1510,8 @@ class BackgroundService {
             clientDataJSON: clientDataJSONBase64,
             attestationObject: attestationObjectBase64,
             authenticatorData: arrayBufferToBase64(authenticatorData),
-            publicKey: arrayBufferToBase64(publicKeySpki),
-            publicKeyAlgorithm: COSE_ALG_ES256,
+            publicKey: arrayBufferToBase64(key.spki),
+            publicKeyAlgorithm: key.algorithm,
             transports: transportsFor(flagSettings.attachment),
           },
           authenticatorAttachment: flagSettings.attachment,
@@ -1275,34 +1560,15 @@ class BackgroundService {
 
       logger.debug('Using passkey', passkey.id, 'for signing');
 
-      if (!passkey.privateKey || typeof passkey.privateKey !== 'string') {
-        throw new Error('Invalid private key format: ' + typeof passkey.privateKey);
+      // A key type this build cannot sign with (from a newer device) is
+      // refused before anything changes, never signed as ES256.
+      if (!isSupportedAlgorithm(passkeyAlgorithm(passkey))) {
+        return {
+          success: false,
+          error: 'This passkey uses a key type this version cannot sign with',
+          name: 'NotSupportedError',
+        };
       }
-      if (passkey.privateKey.length === 0) {
-        throw new Error('Private key is empty');
-      }
-
-      let privateKeyBinary: string;
-      try {
-        privateKeyBinary = atob(passkey.privateKey);
-      } catch (atobError: unknown) {
-        const msg = atobError instanceof Error ? atobError.message : String(atobError);
-        logger.error('Failed to decode private key:', atobError);
-        throw new Error('Invalid base64 encoding for private key: ' + msg);
-      }
-
-      const privateKeyBytes = new Uint8Array(privateKeyBinary.length);
-      for (let i = 0; i < privateKeyBinary.length; i++) {
-        privateKeyBytes[i] = privateKeyBinary.charCodeAt(i);
-      }
-
-      const privateKey = await crypto.subtle.importKey(
-        'pkcs8',
-        privateKeyBytes.buffer,
-        { name: 'ECDSA', namedCurve: 'P-256' },
-        true,
-        ['sign']
-      );
 
       const clientDataJSONBytes = new TextEncoder().encode(
         serializeClientData({
@@ -1365,13 +1631,7 @@ class BackgroundService {
       signatureBase.set(authenticatorDataBytes, 0);
       signatureBase.set(new Uint8Array(clientDataHash), authenticatorDataBytes.length);
 
-      const signatureP1363 = await crypto.subtle.sign(
-        { name: 'ECDSA', hash: 'SHA-256' },
-        privateKey,
-        signatureBase
-      );
-
-      const signatureDER = convertP1363ToDER(signatureP1363);
+      const signature = await signWithPasskey(passkey, signatureBase);
 
       const index = passkeys.findIndex((p) => p.id === passkey!.id);
       if (index >= 0) {
@@ -1388,7 +1648,7 @@ class BackgroundService {
       const rawIdBase64 = base64urlToBase64(passkey.id);
       const clientDataJSONBase64 = arrayBufferToBase64(clientDataJSONBytes.buffer);
       const authenticatorDataBase64 = arrayBufferToBase64(authenticatorData);
-      const signatureBase64 = arrayBufferToBase64(signatureDER);
+      const signatureBase64 = arrayBufferToBase64(signature);
       const userHandleBase64 = passkey.user?.id
         ? typeof passkey.user.id === 'string'
           ? base64urlToBase64(passkey.user.id)
@@ -1548,10 +1808,7 @@ class BackgroundService {
 
       const current = passkeys[index];
       const flags = normalizeBackupFlags(synced, synced);
-      passkeys[index] = {
-        ...withBackupFlags(current, flags, 'manual'),
-        updatedAt: Math.max(Date.now(), (current.updatedAt ?? current.createdAt) + 1),
-      };
+      passkeys[index] = stampEdit(withBackupFlags(current, flags, 'manual'));
       await this.savePasskeys(passkeys);
       this.logWebAuthn(
         'BACKUP',
@@ -1583,6 +1840,10 @@ class BackgroundService {
             .map(({ id }) => ({ kind: 'passkey', id, deletedAt: Date.now() }))
         );
         await this.savePasskeys(filtered);
+        await this.unfileRecords(
+          'passkey',
+          passkeys.filter((entry) => !filtered.includes(entry)).map(({ id }) => id)
+        );
         this.logSync('PASSKEY_DELETED', { credentialId });
         await this.noteVaultChange();
         return { success: true, message: 'Passkey deleted' };
@@ -1648,6 +1909,20 @@ class BackgroundService {
     const newTotp = incomingTotp.filter((entry) => entry?.id && !knownTotp.has(entry.id));
     if (newTotp.length > 0) await saveTotpEntries([...totpEntries, ...newTotp]);
 
+    // A v1 backup has no folders, so its records land at the root.
+    const backupFolders = readFolderState(payload.folders);
+    if (backupFolders.folders.length > 0 || backupFolders.memberships.length > 0) {
+      const restored = new Set([
+        ...newPasskeys.map(({ id }) => `passkey:${id}`),
+        ...newTotp.map(({ id }) => `totp:${id}`),
+      ]);
+      await saveFolders(
+        restoreFolders(await loadFolders(), backupFolders, (kind, id) =>
+          restored.has(`${kind}:${id}`)
+        )
+      );
+    }
+
     if (newPasskeys.length > 0 || newTotp.length > 0 || repaired > 0) {
       await this.noteVaultChange();
     }
@@ -1666,24 +1941,108 @@ class BackgroundService {
       deletions: await this.loadDeletions(),
       passkeys: await this.loadPasskeys(),
       totpEntries: await loadTotpEntries(),
+      folders: await loadFolders(),
     };
   }
 
   private async handleClearVault(): Promise<unknown> {
     const deletedAt = Date.now();
+    const passkeyIds = (await this.loadPasskeys()).map(({ id }) => id);
+    const totpIds = (await loadTotpEntries()).map(({ id }) => id);
     await this.recordDeletions([
-      ...(await this.loadPasskeys()).map(({ id }) => ({ kind: 'passkey' as const, id, deletedAt })),
-      ...(await loadTotpEntries()).map(({ id }) => ({ kind: 'totp' as const, id, deletedAt })),
+      ...passkeyIds.map((id) => ({ kind: 'passkey' as const, id, deletedAt })),
+      ...totpIds.map((id) => ({ kind: 'totp' as const, id, deletedAt })),
     ]);
     await this.savePasskeys([]);
     await saveTotpEntries([]);
+    await this.unfileRecords('passkey', passkeyIds);
+    await this.unfileRecords('totp', totpIds);
     await clearSiteIcons();
     await this.noteVaultChange();
     return { success: true };
   }
 
+  // ==================== FOLDERS ====================
+  // Folders change no record, so they neither count as a sync change nor
+  // travel in a v4 bundle.
+
+  private async handleListFolders(): Promise<unknown> {
+    try {
+      return { success: true, ...(await loadFolders()) };
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { success: false, error: message };
+    }
+  }
+
+  private async handleEditFolders(payload: MessagePayload): Promise<unknown> {
+    try {
+      const next = await this.editFolders(await loadFolders(), payload);
+      await saveFolders(next);
+      return { success: true, ...next };
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      const code = error instanceof FolderError ? error.code : undefined;
+      return { success: false, error: message, ...(code && { code }) };
+    }
+  }
+
+  private async editFolders(state: FolderState, payload: MessagePayload): Promise<FolderState> {
+    const text = (value: unknown): string => (typeof value === 'string' ? value : '');
+    const id = text(payload.id);
+    const parentId = text(payload.parentId) || null;
+    const folderId = text(payload.folderId) || null;
+
+    switch (payload.action) {
+      case 'create':
+        return createFolder(state, text(payload.name), parentId);
+      case 'rename':
+        return renameFolder(state, id, text(payload.name));
+      case 'move':
+        return moveFolder(state, id, parentId);
+      case 'delete':
+        return deleteFolder(state, id);
+      case 'file': {
+        const recordId = text(payload.recordId);
+        if (payload.recordKind === 'passkey') {
+          if (!(await this.loadPasskeys()).some((entry) => entry.id === recordId)) {
+            throw new Error('Passkey not found');
+          }
+          return fileRecord(state, 'passkey', recordId, folderId);
+        }
+        if (payload.recordKind === 'totp') {
+          if (!(await loadTotpEntries()).some((entry) => entry.id === recordId)) {
+            throw new Error('Entry not found');
+          }
+          return fileRecord(state, 'totp', recordId, folderId);
+        }
+        throw new Error('Unknown record kind');
+      }
+      default:
+        throw new Error('Unknown folder action');
+    }
+  }
+
+  /**
+   * A deleted record leaves its folder. Bookkeeping: the record is already
+   * gone, and a stale entry for a missing record is harmless, so a failure
+   * here is logged instead of failing the delete.
+   */
+  private async unfileRecords(kind: 'passkey' | 'totp', ids: string[]): Promise<void> {
+    try {
+      const before = await loadFolders();
+      const after = ids.reduce((state, id) => fileRecord(state, kind, id, null), before);
+      if (after !== before) {
+        await saveFolders(after);
+      }
+    } catch (error) {
+      logger.error('Failed to unfile deleted records:', error);
+    }
+  }
+
   private async handleFactoryReset(): Promise<unknown> {
     await syncService.disconnect();
+    await this.stopExtraSyncs();
     await secureStorage.lock();
     await chrome.storage.local.clear();
     return { success: true };
@@ -1778,6 +2137,7 @@ class BackgroundService {
       await this.recordDeletions([{ kind: 'totp', id, deletedAt: Date.now() }]);
       const deleted = await deleteTotpEntryStore(id);
       if (!deleted) return { success: false, error: 'Entry not found' };
+      await this.unfileRecords('totp', [id]);
       this.logSync('TOTP_DELETED', { id });
       await this.noteVaultChange();
       return { success: true };
@@ -1887,9 +2247,12 @@ class BackgroundService {
         devices: [newDevice],
       };
 
+      // A chain made by this build speaks v5 only: no older device can be on it.
+      const syncState = await createSyncState(seedHashHex, chainId, ChainOrigin.Created);
       await this.saveSyncChain(
         { enabled: true, chainId, deviceId, deviceName, seedHash: seedHashHex },
-        chain
+        chain,
+        syncState
       );
 
       await syncService.initialize(
@@ -1951,7 +2314,10 @@ class BackgroundService {
         seedHash: seedHashHex,
       };
 
-      await this.saveSyncChain(config, chain);
+      // The chain may predate v5: the bridge stays pending until v5 settles
+      // and shows whether a peer still needs it.
+      const syncState = await createSyncState(seedHashHex, chainId, ChainOrigin.Joined);
+      await this.saveSyncChain(config, chain, syncState);
 
       await syncService.initialize(
         chainId,
@@ -1977,10 +2343,18 @@ class BackgroundService {
    * same storage write as the cleartext config that keeps every other field.
    * Serialized with PIN setup and removal, which read both sync configs.
    */
-  private saveSyncChain(config: SyncConfig, chain: SyncChain): Promise<void> {
+  private saveSyncChain(
+    config: SyncConfig,
+    chain: SyncChain,
+    syncState: SyncStateV5 | null
+  ): Promise<void> {
     return this.withVault(async () => {
       if (!(await secureStorage.isSetup())) {
-        await chrome.storage.local.set({ [SYNC_CONFIG_KEY]: config, [SYNC_DEVICES_KEY]: chain });
+        await chrome.storage.local.set({
+          [SYNC_CONFIG_KEY]: config,
+          [SYNC_DEVICES_KEY]: chain,
+          [SYNC_STATE_KEY]: syncState,
+        });
         return;
       }
       const publicConfig = { ...config };
@@ -1993,13 +2367,17 @@ class BackgroundService {
           seedHash: config.seedHash,
           enabled: config.enabled,
         },
-        { [SYNC_CONFIG_KEY]: publicConfig, [SYNC_DEVICES_KEY]: chain }
+        { [SYNC_CONFIG_KEY]: publicConfig, [SYNC_DEVICES_KEY]: chain, [SYNC_STATE_KEY]: syncState }
       );
     });
   }
 
   private async leaveSyncChain(): Promise<unknown> {
     try {
+      // The default chain carries the root; leave the extra chains first.
+      if ((await this.loadExtraChains()).length > 0) {
+        return { success: false, error: 'Leave the other sync chains first.' };
+      }
       await syncService.disconnect();
 
       // Serialized with PIN setup and removal, which read both sync configs.
@@ -2013,10 +2391,15 @@ class BackgroundService {
             seedHash: null,
           },
           [SYNC_DEVICES_KEY]: null,
+          [SYNC_STATE_KEY]: null,
         });
+        // On no chain now: bindings name chains this device left.
+        await chrome.storage.local.remove(SHARES_STORAGE_KEY);
         // Removing the PIN would otherwise bring the left chain back from the
         // encrypted copy.
         await secureStorage.deleteSyncConfig();
+        // The journal belongs to the chain left.
+        await deleteSyncJournal();
       });
 
       this.logSync('SYNC_CHAIN_LEFT', {});
@@ -2052,6 +2435,245 @@ class BackgroundService {
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
       console.error('Failed to get sync chain info:', error);
+      return { success: false, error: message };
+    }
+  }
+
+  /** Seeds of extra chains; null while a PIN'd vault is locked. */
+  private async readChainSeeds(): Promise<Record<string, string> | null> {
+    try {
+      return await loadChainSeeds();
+    } catch {
+      return null;
+    }
+  }
+
+  /** Start every extra chain not running yet. A locked vault starts none. */
+  private async startExtraSyncs(): Promise<void> {
+    const extras = await this.loadExtraChains();
+    if (extras.length === 0) {
+      return;
+    }
+    const seeds = await this.readChainSeeds();
+    if (!seeds) {
+      return;
+    }
+    await Promise.all(
+      extras.map(async (extra) => {
+        const seedHash = seeds[extra.chainId];
+        if (!seedHash) {
+          return;
+        }
+        let service = this.extraSyncs.get(extra.chainId);
+        if (!service) {
+          service = new SyncService(ChainRole.Extra);
+          this.extraSyncs.set(extra.chainId, service);
+        }
+        try {
+          await service.initialize(
+            extra.chainId,
+            extra.deviceId,
+            seedHash,
+            extra.deviceName || undefined,
+            this.syncVaultAdapter(extra.chainId)
+          );
+        } catch (error) {
+          logger.error('Failed to start an extra sync chain:', error);
+        }
+      })
+    );
+  }
+
+  private async stopExtraSyncs(): Promise<void> {
+    const services = [...this.extraSyncs.values()];
+    this.extraSyncs.clear();
+    await Promise.all(services.map((service) => service.disconnect()));
+  }
+
+  /** Chains, their status, and the collections each carries, for the sync settings. */
+  private async getSyncChains(): Promise<unknown> {
+    try {
+      const chains = await this.currentChains();
+      const config = (await chrome.storage.local.get(SYNC_CONFIG_KEY))[SYNC_CONFIG_KEY] as
+        | SyncConfig
+        | undefined;
+      const extras = await this.loadExtraChains();
+      const describe = (
+        chainId: string,
+        service: SyncService | undefined,
+        entry: { label: string; deviceName: string; isDefault: boolean },
+        lastSync: number | null
+      ) => {
+        const status = service?.getStatus();
+        const running = status?.chainId === chainId;
+        return {
+          chainId,
+          ...entry,
+          running,
+          connected: running && status!.connected,
+          lastError: status?.lastError || '',
+          devices: (running && service!.syncOverview([], null)?.devices.length) || 0,
+          lastSync,
+        };
+      };
+      const list = [];
+      if (chains.defaultId) {
+        list.push(
+          describe(
+            chains.defaultId,
+            syncService,
+            { label: '', deviceName: config?.deviceName || '', isDefault: true },
+            this.syncStatus.lastSyncSuccess
+          )
+        );
+      }
+      for (const extra of extras) {
+        list.push(
+          describe(
+            extra.chainId,
+            this.extraSyncs.get(extra.chainId),
+            { label: extra.label, deviceName: extra.deviceName, isDefault: false },
+            this.extraPublished.get(extra.chainId) ?? null
+          )
+        );
+      }
+
+      if ((await secureStorage.isSetup()) && !secureStorage.isStorageUnlocked()) {
+        return { success: true, chains: list, collections: [], locked: true };
+      }
+      const folders = await this.withVault(() => loadFolders(StorageActivity.Maintenance));
+      const bound = collectionChains(folders, await this.loadShares(), chains);
+      const names = new Map(folders.folders.map((folder) => [folder.id, folder.name]));
+      const collections = Object.entries(bound).map(([id, ids]) => ({
+        id,
+        name: names.get(id) || '',
+        chains: ids,
+      }));
+      return { success: true, chains: list, collections, locked: false };
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { success: false, error: message };
+    }
+  }
+
+  private async seedHashOf(mnemonic: string): Promise<string> {
+    const digest = await crypto.subtle.digest('SHA-256', new Uint8Array(mnemonicToBytes(mnemonic)));
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  /**
+   * Create or join a chain beside the default one. It carries nothing until a
+   * collection is bound to it, and never runs the v4 bridge.
+   */
+  private async addExtraChain(payload: MessagePayload, origin: ChainOrigin): Promise<unknown> {
+    try {
+      const chains = await this.currentChains();
+      if (!chains.defaultId) {
+        return { success: false, error: 'Set up sync first.' };
+      }
+      const label = String(payload.label || '')
+        .trim()
+        .slice(0, 64);
+      // Same device name as on the default chain, unless one is given.
+      const config = (await chrome.storage.local.get(SYNC_CONFIG_KEY))[SYNC_CONFIG_KEY] as
+        | SyncConfig
+        | undefined;
+      const deviceName =
+        String(payload.deviceName || '').trim() || config?.deviceName || this.getDeviceType();
+      let mnemonic = String(payload.mnemonic || '')
+        .trim()
+        .toLowerCase();
+      if (origin === ChainOrigin.Created) {
+        mnemonic = await generateMnemonic(Number(payload.wordCount) === 12 ? 12 : 24);
+      } else if (!validateMnemonic(mnemonic)) {
+        return { success: false, error: 'Invalid recovery phrase' };
+      }
+
+      const seedHash = await this.seedHashOf(mnemonic);
+      const chainId = seedHash.substring(0, 32);
+      if (chains.ids.includes(chainId)) {
+        return { success: false, error: 'This device is already on that chain.' };
+      }
+      const extra: ExtraChain = {
+        chainId,
+        deviceId: crypto.randomUUID(),
+        deviceName,
+        label,
+        createdAt: Date.now(),
+      };
+      // No v4 bridge on an extra chain, whether created or joined.
+      const syncState = await createSyncState(seedHash, chainId, ChainOrigin.Created);
+      await this.withVault(async () => {
+        await saveChainSeeds({ ...(await loadChainSeeds()), [chainId]: seedHash });
+        await chrome.storage.local.set({
+          [SYNC_CHAINS_KEY]: [...(await this.loadExtraChains()), extra],
+          [syncStateKey(chainId)]: syncState,
+        });
+      });
+      await this.startExtraSyncs();
+      this.logSync('EXTRA_CHAIN_ADDED', { chainId, origin });
+      return {
+        success: true,
+        chainId,
+        ...(origin === ChainOrigin.Created ? { mnemonic } : {}),
+      };
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { success: false, error: message };
+    }
+  }
+
+  /**
+   * Leave an extra chain. Records it brought stay here; its collections stay
+   * off every chain until bound again.
+   */
+  private async leaveExtraChain(payload: MessagePayload): Promise<unknown> {
+    try {
+      const chainId = String(payload.chainId || '');
+      const service = this.extraSyncs.get(chainId);
+      this.extraSyncs.delete(chainId);
+      this.extraPublished.delete(chainId);
+      await service?.disconnect();
+      await this.withVault(async () => {
+        const seeds = await loadChainSeeds();
+        delete seeds[chainId];
+        await saveChainSeeds(seeds);
+        const shares = await this.loadShares();
+        await this.saveShares(forgetChain(shares, chainId), shares);
+        const extras = (await this.loadExtraChains()).filter((extra) => extra.chainId !== chainId);
+        await chrome.storage.local.set({ [SYNC_CHAINS_KEY]: extras });
+        await chrome.storage.local.remove(syncStateKey(chainId));
+      });
+      this.logSync('EXTRA_CHAIN_LEFT', { chainId });
+      return { success: true };
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { success: false, error: message };
+    }
+  }
+
+  /** Bind a collection (top-level folder) to a chain, or unbind it. */
+  private async bindCollectionTo(payload: MessagePayload): Promise<unknown> {
+    try {
+      const folderId = String(payload.folderId || '');
+      const chainId = String(payload.chainId || '');
+      const bound = payload.bound === true;
+      const chains = await this.currentChains();
+      if (!chains.ids.includes(chainId)) {
+        return { success: false, error: 'Unknown sync chain' };
+      }
+      await this.withVault(async () => {
+        const folders = await loadFolders(StorageActivity.Maintenance);
+        if (!(folderId in collectionChains(folders, {}, chains))) {
+          throw new FolderError(FolderErrorCode.Missing);
+        }
+        const shares = await this.loadShares();
+        await this.saveShares(bindCollection(shares, folderId, chainId, bound, chains), shares);
+      });
+      this.nudgeChains();
+      return { success: true };
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
       return { success: false, error: message };
     }
   }
@@ -2118,6 +2740,149 @@ class BackgroundService {
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
       logger.error('Error getting sync status:', error);
+      return { success: false, error: message };
+    }
+  }
+
+  /**
+   * Sync v5 settings for the sync settings page. Read from the stored state
+   * when v5 is not running here (locked vault, offline), so they show then too.
+   */
+  private async getSyncV5Info(): Promise<unknown> {
+    try {
+      const stored = await chrome.storage.local.get([
+        SYNC_CONFIG_KEY,
+        SYNC_DEVICES_KEY,
+        SYNC_STATE_KEY,
+      ]);
+      const config = stored[SYNC_CONFIG_KEY] as SyncConfig | undefined;
+      if (!config?.enabled || !config.chainId) {
+        return { success: true, info: null };
+      }
+
+      const chain = stored[SYNC_DEVICES_KEY] as SyncChain | null;
+      const known = (chain?.devices || [])
+        .filter((device) => device.id !== config.deviceId && !device.isThisDevice)
+        .map((device) => device.id);
+      const digest = await this.localVaultDigest();
+      const live = syncService.syncOverview(known, digest);
+      if (live) {
+        return { success: true, info: { ...live, running: true } };
+      }
+
+      const state = readSyncState(stored[SYNC_STATE_KEY], config.chainId);
+      if (state.kind === 'newer') {
+        return { success: true, info: { newer: true } };
+      }
+      if (state.kind === 'missing') {
+        return { success: true, info: null };
+      }
+      const overview = describeSync(state.state, known, digest);
+      return { success: true, info: { ...overview, v4RelayKey: null, running: false } };
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { success: false, error: message };
+    }
+  }
+
+  // The digest peers compare against; null while a PIN'd vault is locked.
+  private async localVaultDigest(): Promise<string | null> {
+    if ((await secureStorage.isSetup()) && !secureStorage.isStorageUnlocked()) {
+      return null;
+    }
+    // Peers on the default chain report the digest of what it carries.
+    const chainId = (await this.currentChains()).defaultId;
+    return this.withVault(async () => {
+      if (chainId) {
+        return vaultDigest(await this.chainContents(chainId));
+      }
+      const snapshot = await this.readVaultSnapshot();
+      const folders = await loadFolders(StorageActivity.Maintenance);
+      return vaultDigest({ ...snapshot, folders } as Parameters<typeof vaultDigest>[0]);
+    });
+  }
+
+  /**
+   * Relay health, peers, alerts and journal for sync settings. While sync is
+   * not running here the stored journal still shows, unless the vault is locked.
+   */
+  private async getSyncMonitor(): Promise<unknown> {
+    try {
+      const stored = await chrome.storage.local.get([
+        SYNC_CONFIG_KEY,
+        SYNC_DEVICES_KEY,
+        SYNC_STATE_KEY,
+      ]);
+      const config = stored[SYNC_CONFIG_KEY] as SyncConfig | undefined;
+      if (!config?.enabled || !config.chainId) {
+        return { success: true, monitor: null };
+      }
+      const legacy = this.legacyDevices(config, stored);
+      const live = syncService.syncMonitor();
+      if (live) {
+        return { success: true, monitor: live, running: true, legacy };
+      }
+      if ((await secureStorage.isSetup()) && !secureStorage.isStorageUnlocked()) {
+        return { success: true, monitor: null, locked: true };
+      }
+      const monitor = SyncMonitor.load(await loadSyncJournal(), config.chainId, { save() {} });
+      return { success: true, monitor: monitor.report(), running: false, legacy };
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { success: false, error: message };
+    }
+  }
+
+  // Devices only heard on v4 that have not announced v5, while the bridge runs.
+  private legacyDevices(
+    config: SyncConfig,
+    stored: Record<string, unknown>
+  ): Array<{ name: string; lastSeen: number }> {
+    const state = readSyncState(stored[SYNC_STATE_KEY], config.chainId || '');
+    if (state.kind !== 'ready' || !state.state.bridge.on) {
+      return [];
+    }
+    const chain = stored[SYNC_DEVICES_KEY] as SyncChain | null;
+    return (chain?.devices || [])
+      .filter((device) => device.id !== config.deviceId && !device.isThisDevice)
+      .filter((device) => !state.state.upgraded.includes(device.id))
+      .map((device) => ({ name: device.name, lastSeen: device.lastSeen }));
+  }
+
+  private async dismissSyncAlerts(): Promise<unknown> {
+    try {
+      if (syncService.dismissSyncAlerts()) {
+        return { success: true };
+      }
+      const config = (await chrome.storage.local.get(SYNC_CONFIG_KEY))[SYNC_CONFIG_KEY] as
+        | SyncConfig
+        | undefined;
+      if (!config?.chainId) {
+        return { success: true };
+      }
+      const monitor = SyncMonitor.load(await loadSyncJournal(), config.chainId, {
+        save: (record) => this.withVault(() => saveSyncJournal(record)),
+      });
+      monitor.dismiss();
+      await monitor.flush();
+      return { success: true };
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      return { success: false, error: message };
+    }
+  }
+
+  private async syncV5Action(payload: MessagePayload): Promise<unknown> {
+    try {
+      const action = payload.action as SyncAction;
+      if (!Object.values(SyncAction).includes(action)) {
+        throw new Error('Unknown sync action');
+      }
+      const deviceId = typeof payload.deviceId === 'string' ? payload.deviceId : '';
+      await syncService.applySyncAction(action, deviceId);
+      return { success: true };
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
       return { success: false, error: message };
     }
   }
@@ -2275,6 +3040,9 @@ class BackgroundService {
         (await loadTotpEntries()) as SyncTotpEntry[]
       );
       await syncService.requestSync();
+      // Extra chains: start any not running, republish the rest.
+      await this.startExtraSyncs();
+      this.nudgeChains(config.chainId || undefined);
 
       // Both calls return quietly when no relay is open, and initialize()
       // gives up waiting after a grace period. Report what actually happened.
@@ -2340,7 +3108,17 @@ class BackgroundService {
       }
 
       await this.reconcileSecureStorageFromRaw();
-      await chrome.storage.local.remove([PASSKEY_STORAGE_KEY, 'totp_entries']);
+      const rawSeeds = (await chrome.storage.local.get(CHAIN_SEEDS_KEY))[CHAIN_SEEDS_KEY];
+      if (rawSeeds) {
+        await secureStorage.storeChainSeeds(rawSeeds);
+      }
+      await chrome.storage.local.remove([
+        PASSKEY_STORAGE_KEY,
+        'totp_entries',
+        FOLDERS_STORAGE_KEY,
+        SYNC_JOURNAL_KEY,
+        CHAIN_SEEDS_KEY,
+      ]);
       if (config?.seedHash) {
         const publicConfig = { ...config };
         delete publicConfig.seedHash;
@@ -2409,6 +3187,7 @@ class BackgroundService {
   private async handleLockSecureStorage(): Promise<unknown> {
     try {
       await syncService.disconnect();
+      await this.stopExtraSyncs();
       await secureStorage.lock();
       return { success: true, message: 'Secure storage locked' };
     } catch (error: unknown) {
@@ -2442,6 +3221,9 @@ class BackgroundService {
         await chrome.storage.local.set({
           [PASSKEY_STORAGE_KEY]: vault.passkeys,
           totp_entries: vault.totpEntries,
+          ...(vault.folders ? { [FOLDERS_STORAGE_KEY]: vault.folders } : {}),
+          ...(vault.syncJournal ? { [SYNC_JOURNAL_KEY]: vault.syncJournal } : {}),
+          ...(vault.chainSeeds ? { [CHAIN_SEEDS_KEY]: vault.chainSeeds } : {}),
           ...(restoreSeed ? { [SYNC_CONFIG_KEY]: { ...live, seedHash } } : {}),
         });
       });
@@ -2514,10 +3296,11 @@ class BackgroundService {
     iv: string;
     salt: string;
     password: string;
+    kdf?: unknown; // Recorded in a v2 backup; v1 used the default
   }): Promise<unknown> {
     try {
-      const { data, iv, salt, password } = payload;
-      const decrypted = await decryptWithPassword(data, iv, salt, password);
+      const { data, iv, salt, password, kdf } = payload;
+      const decrypted = await decryptWithPassword(data, iv, salt, password, kdf ?? undefined);
       return { success: true, data: decrypted };
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);

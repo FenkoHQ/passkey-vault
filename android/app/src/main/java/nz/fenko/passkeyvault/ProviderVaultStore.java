@@ -47,7 +47,7 @@ final class ProviderVaultStore {
             String customRelaysJson) {
         SharedPreferences store = prefs(context);
         JSONObject config = mergeConfig(store.getString(SYNC_CONFIG, "{}"), syncConfigJson);
-        JSONArray deletions = config.optJSONArray("deletions");
+        JSONArray deletions = removals(config);
         store.edit()
                 .putString(PASSKEYS, mergeEntries(store.getString(PASSKEYS, "[]"), passkeysJson, deletions, "passkey"))
                 .putString(TOTP, mergeEntries(store.getString(TOTP, "[]"), totpJson, deletions, "totp"))
@@ -55,6 +55,20 @@ final class ProviderVaultStore {
                 .putString(SYNC_DEVICES, normalizeJson(syncDevicesJson, "null"))
                 .putString(CUSTOM_RELAYS, normalizeArray(customRelaysJson))
                 .apply();
+    }
+
+    /**
+     * Deletions plus drops: records unshared from every sync chain this device
+     * is on. The web app owns the drop list, so the newest config's list wins.
+     */
+    private static JSONArray removals(JSONObject config) {
+        JSONArray out = new JSONArray();
+        for (String field : new String[]{"deletions", "drops"}) {
+            JSONArray list = config.optJSONArray(field);
+            if (list == null) { continue; }
+            for (int i = 0; i < list.length(); i++) { out.put(list.opt(i)); }
+        }
+        return out;
     }
 
     static synchronized void resetVault(Context context) {
@@ -139,6 +153,15 @@ final class ProviderVaultStore {
         if (other.has("backupSource")) { winner.put("backupSource", other.get("backupSource")); }
     }
 
+    /**
+     * A passkey's key type never changes: a copy from a build that predates
+     * the field must not erase it. Mirrors carryAlgorithm() in src/sync/merge.ts.
+     */
+    private static void carryAlgorithm(JSONObject winner, JSONObject other) throws JSONException {
+        if (other == null || winner.has("algorithm") || !other.has("algorithm")) { return; }
+        winner.put("algorithm", other.get("algorithm"));
+    }
+
     private static String mergeEntries(String local, String incoming, JSONArray deletions, String kind) {
         Map<String, JSONObject> records = new LinkedHashMap<>();
         try {
@@ -155,6 +178,7 @@ final class ProviderVaultStore {
                     JSONObject winner = current == null || version > currentVersion ||
                             (version == currentVersion && recordOrder(item).compareTo(recordOrder(current)) > 0) ? item : current;
                     carryBackupFields(winner, winner == item ? current : item);
+                    carryAlgorithm(winner, winner == item ? current : item);
                     winner.put("counter", counter);
                     records.put(id, winner);
                 }
@@ -412,6 +436,9 @@ final class ProviderVaultStore {
     }
 
     static final class PasskeyRecord {
+        // COSE ES256: the key type of records that carry no algorithm.
+        private static final int COSE_ES256 = -7;
+
         String id;
         String credentialId;
         String rpId;
@@ -462,6 +489,22 @@ final class ProviderVaultStore {
             } catch (JSONException ignored) {
             }
             return record;
+        }
+
+        /**
+         * COSE algorithm of this passkey. A record without one predates the
+         * field and is ES256; a malformed value matches no algorithm.
+         * Mirrors passkeyAlgorithm() in src/utils/algorithms.ts.
+         */
+        int algorithm() {
+            if (source == null || source.isNull("algorithm")) { return COSE_ES256; }
+            return source.optInt("algorithm", Integer.MIN_VALUE);
+        }
+
+        /** Whether the native signer has this key type: ES256, ML-DSA-44 or ML-DSA-65. */
+        boolean isSignable() {
+            int algorithm = algorithm();
+            return algorithm == COSE_ES256 || MlDsa.isMlDsa(algorithm);
         }
 
         JSONObject toJson() {

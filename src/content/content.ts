@@ -9,7 +9,8 @@ import { initI18n, t } from '../i18n';
 import { logger } from '../utils/logger';
 import { readPageIcon } from '../site-icons/page-capture';
 import { describeFrame } from './frame';
-import { acceptsEs256 } from '../utils/algorithms';
+import { pickAlgorithm } from '../utils/algorithms';
+import { loadWebAuthnFlags } from '../background/webauthn-settings';
 import { isRpIdValidForHost } from '../utils/rp-id';
 import { VaultDialogClient } from './vault-dialog-client';
 import {
@@ -316,9 +317,10 @@ class ContentScript {
           return;
         }
 
-        // The vault only makes ES256 keys. When the site does not accept
-        // them, another authenticator may support what it asks for.
-        if (!acceptsEs256(pk?.pubKeyCredParams)) {
+        // The vault makes ES256 and ML-DSA keys. When the site accepts
+        // neither, another authenticator may support what it asks for.
+        const { mlDsa } = await loadWebAuthnFlags();
+        if (pickAlgorithm(pk?.pubKeyCredParams, mlDsa) === null) {
           this.postPassthroughResponse(
             'PASSKEY_CREATE_RESPONSE',
             requestId,

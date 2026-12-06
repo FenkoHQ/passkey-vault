@@ -54,6 +54,18 @@ public final class FenkoVaultProviderSelfTest {
         require(passkey.credentialId.equals(roundTrip.credentialId), "roundTrip credentialId mismatch");
         require(passkey.counter == roundTrip.counter, "roundTrip counter mismatch");
 
+        // An ML-DSA-65 passkey from the extension signs with its seed: a
+        // 3309-byte FIPS 204 signature, 4412 base64url characters.
+        JSONObject mlDsaJson = new JSONObject(passkey.toJson().toString())
+                .put("algorithm", MlDsa.ML_DSA_65)
+                .put("privateKey", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+        ProviderVaultStore.PasskeyRecord mlDsa = ProviderVaultStore.PasskeyRecord.fromJson(mlDsaJson);
+        require(mlDsa.isSignable(), "ML-DSA passkey skipped");
+        JSONObject mlDsaAuth = new JSONObject(WebAuthnNative.authenticationResponseJson(
+                mlDsa, request.toString(), "https://example.com"));
+        require(mlDsaAuth.getJSONObject("response").getString("signature").length() == 4412,
+                "ML-DSA-65 signature has the wrong size");
+
         System.out.println(new JSONObject()
                 .put("ok", true)
                 .put("rpId", passkey.rpId)

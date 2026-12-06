@@ -1,0 +1,11 @@
+# Public keys allowed to publish on this relay, one per line.
+# Copy this file to allowlist.txt in the same folder and edit it there.
+# Text after the key is a label. Lines starting with # are ignored.
+# The relay reads the file again whenever it changes.
+#
+# Find the keys in Fenko Vault: sync settings, Devices tab, Relay keys
+# (extension), or the Sync screen (mobile app).
+#
+# <64 hex characters>                                                 <label>
+# 0000000000000000000000000000000000000000000000000000000000000000  chain key (older versions)
+# 1111111111111111111111111111111111111111111111111111111111111111  laptop

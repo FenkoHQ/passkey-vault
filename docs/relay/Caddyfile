@@ -1,0 +1,22 @@
+# Caddy in front of strfry: TLS certificates, WebSocket proxying, access log.
+# RELAY_HOST and ACME_EMAIL come from the .env file next to docker-compose.yml.
+{
+	email {$ACME_EMAIL}
+}
+
+{$RELAY_HOST} {
+	# One JSON object per request on stderr; Docker keeps and rotates it.
+	log {
+		output stderr
+		format json
+	}
+
+	# strfry serves Prometheus metrics on the relay port. Keep them private.
+	@metrics path /metrics
+	respond @metrics 404
+
+	# WebSocket upgrades are proxied as-is. strfry reads the client address from X-Real-IP.
+	reverse_proxy strfry:7777 {
+		header_up X-Real-IP {remote_host}
+	}
+}

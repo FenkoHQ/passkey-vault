@@ -1,6 +1,20 @@
 import { SyncDevice } from '../types';
 import { initAndLocalize, t } from '../i18n';
 import { initTheme } from '../theme';
+import { SyncAction } from '../sync/sync-session';
+import { BridgeEnd, type SyncOverview } from '../sync/sync-state';
+import { ChainMode, PeerSync } from '../sync/sync-v5';
+import {
+  AlertKind,
+  DIVERGENCE_ALERT_MS,
+  JournalKind,
+  RelayState,
+  WRITE_ALERT_MS,
+  journalExport,
+  type JournalEntry,
+  type MonitorReport,
+  type SyncAlert,
+} from '../sync/sync-monitor';
 
 const STORAGE_KEY = 'sync_config';
 
@@ -46,6 +60,24 @@ interface SyncDebugInfo {
   hasSigningKey?: boolean;
   logsCount?: number;
 }
+
+/** What GET_SYNC_V5_INFO answers. */
+type SyncV5Info =
+  | (SyncOverview & { v4RelayKey: string | null; running: boolean })
+  | { newer: true };
+
+const BRIDGE_REASON_KEYS: Record<BridgeEnd, string> = {
+  [BridgeEnd.Upgraded]: 'syncBridgeReasonUpgraded',
+  [BridgeEnd.Expired]: 'syncBridgeReasonExpired',
+  [BridgeEnd.User]: 'syncBridgeReasonUser',
+  [BridgeEnd.Approval]: 'syncBridgeReasonApproval',
+  [BridgeEnd.NewChain]: 'syncBridgeReasonNewChain',
+};
+
+const PEER_KEYS: Record<PeerSync, string> = {
+  [PeerSync.InSync]: 'syncPeerInSync',
+  [PeerSync.Diverged]: 'syncPeerDiverged',
+};
 
 let autoRefreshInterval: ReturnType<typeof setInterval> | null = null;
 
@@ -95,6 +127,15 @@ function setupTabNavigation(): void {
       // Load devices when switching to devices tab
       if (tabName === 'devices') {
         loadDevicesList();
+        void loadSyncV5();
+      }
+
+      if (tabName === 'health') {
+        void loadMonitor();
+      }
+
+      if (tabName === 'chains') {
+        void loadChains();
       }
     });
   });
@@ -156,6 +197,17 @@ function setupEventListeners(): void {
   if (clearLogsBtn) {
     clearLogsBtn.addEventListener('click', clearDebugLogs);
   }
+
+  document.getElementById('sync-v5-section')?.addEventListener('click', onSyncV5Click);
+  document.getElementById('chains-list')?.addEventListener('click', onLeaveChain);
+  document.getElementById('collections-list')?.addEventListener('change', onBindingChange);
+  document.getElementById('add-chain-form')?.addEventListener('submit', onAddChain);
+  document.getElementById('export-journal-btn')?.addEventListener('click', exportJournal);
+  document.getElementById('sync-alerts')?.addEventListener('click', (event) => {
+    if ((event.target as HTMLElement).closest('#dismiss-alerts-btn')) {
+      void dismissAlerts();
+    }
+  });
 }
 
 async function confirmLeaveChain(): Promise<void> {
@@ -250,6 +302,11 @@ function showSynced(config: SyncConfig): void {
   if (devicesListEl) {
     devicesListEl.innerHTML = `<p>${t('syncLoadingDevices')}</p>`;
     loadDevicesList();
+  }
+  void loadSyncV5();
+  void loadMonitor();
+  if (!monitorInterval) {
+    monitorInterval = setInterval(() => void loadMonitor(), MONITOR_REFRESH_MS);
   }
 
   loadSyncStatus();
@@ -480,6 +537,493 @@ function escapeHtml(text: string): string {
   const div = document.createElement('div');
   div.textContent = text;
   return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// ==================== SYNC V5 ====================
+
+async function loadSyncV5(): Promise<void> {
+  const section = document.getElementById('sync-v5-section');
+  if (!section) return;
+  try {
+    const result = await chrome.runtime.sendMessage({ type: 'GET_SYNC_V5_INFO' });
+    const info = result?.success ? (result.info as SyncV5Info | null) : null;
+    section.style.display = info ? 'block' : 'none';
+    if (info) renderSyncV5(info);
+  } catch (error) {
+    console.error('Failed to load sync v5 settings:', error);
+  }
+}
+
+function renderSyncV5(info: SyncV5Info): void {
+  const notice = document.getElementById('sync-v5-notice')!;
+  const bridgeEl = document.getElementById('sync-v5-bridge')!;
+  const approvalEl = document.getElementById('sync-v5-approval')!;
+  const devicesEl = document.getElementById('sync-v5-devices')!;
+  const keysEl = document.getElementById('sync-v5-keys')!;
+
+  if ('newer' in info) {
+    notice.textContent = t('syncV5Newer');
+    notice.style.display = 'block';
+    [bridgeEl, approvalEl, devicesEl, keysEl].forEach((el) => (el.innerHTML = ''));
+    return;
+  }
+  notice.textContent = info.running ? '' : t('syncNotRunning');
+  notice.style.display = info.running ? 'none' : 'block';
+  const disabled = info.running ? '' : 'disabled';
+
+  const { bridge } = info;
+  const date = new Date(bridge.endsAt).toLocaleDateString();
+  const pending = bridge.pending
+    ? `<p class="help-text">${escapeHtml(t('syncBridgePending'))}</p>`
+    : '';
+  bridgeEl.innerHTML = bridge.on
+    ? `<p>${escapeHtml(t('syncBridgeOn', { date }))}</p>${pending}
+       <p class="help-text">${escapeHtml(t('syncBridgeWaiting', { count: bridge.waiting }))}</p>
+       <button class="btn btn-secondary btn-sm" data-sync-action="${SyncAction.EndBridge}" ${disabled}>${escapeHtml(t('syncBridgeStop'))}</button>`
+    : `<p>${escapeHtml(t('syncBridgeOff', { reason: t(BRIDGE_REASON_KEYS[bridge.reason] || 'syncBridgeReasonUser') }))}</p>`;
+
+  const self = info.devices.find((device) => device.self);
+  const approval = info.mode === ChainMode.Approval;
+  approvalEl.innerHTML = approval
+    ? `<p>${escapeHtml(t('syncApprovalOn'))}</p>${self?.approved ? '' : `<p class="help-text">${escapeHtml(t('syncApprovalSelfPending'))}</p>`}`
+    : `<p>${escapeHtml(t('syncApprovalOff'))}</p>
+       <div class="warning-box">${escapeHtml(t('syncApprovalWarning'))}</div>
+       <button class="btn btn-secondary btn-sm" data-sync-action="${SyncAction.EnableApproval}" ${disabled}>${escapeHtml(t('syncApprovalEnable'))}</button>`;
+
+  const canManage = approval && self?.approved && info.running;
+  devicesEl.innerHTML = info.devices
+    .map((device) => {
+      const pending = approval && !device.approved;
+      const state = device.self
+        ? t('optionsThisDevice')
+        : pending
+          ? t('syncPeerPending')
+          : t(device.sync ? PEER_KEYS[device.sync] : 'syncPeerUnknown');
+      const action =
+        !canManage || device.self ? null : pending ? SyncAction.Approve : SyncAction.Evict;
+      const label = action === SyncAction.Approve ? t('syncApprove') : t('syncEvict');
+      return `
+        <div class="device-card ${device.self ? 'this-device' : ''}">
+          <div class="device-header">
+            <div class="device-info">
+              <div class="device-name">${escapeHtml(device.name)}</div>
+              <div class="device-meta">
+                <span class="device-type">${escapeHtml(device.type)}</span>
+                <span class="badge">${escapeHtml(state)}</span>
+              </div>
+            </div>
+            ${action ? `<button class="btn btn-secondary btn-sm" data-sync-action="${action}" data-device-id="${escapeHtml(device.id)}" data-device-name="${escapeHtml(device.name)}">${escapeHtml(label)}</button>` : ''}
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  const keys = info.devices.map(
+    (device) =>
+      `<div class="relay-key"><span>${escapeHtml(device.name)}</span> <code>${escapeHtml(device.nostr)}</code></div>`
+  );
+  if (info.v4RelayKey) {
+    keys.unshift(
+      `<div class="relay-key"><span>${escapeHtml(t('syncRelayKeyChain'))}</span> <code>${escapeHtml(info.v4RelayKey)}</code></div>`
+    );
+  }
+  keysEl.innerHTML = keys.join('');
+}
+
+// Every v5 control carries its action, and a device id when it acts on one.
+async function onSyncV5Click(event: Event): Promise<void> {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-sync-action]');
+  if (!button) return;
+  const action = button.dataset.syncAction as SyncAction;
+  const deviceId = button.dataset.deviceId || '';
+
+  const confirmations: Partial<Record<SyncAction, string>> = {
+    [SyncAction.EndBridge]: t('syncBridgeStopConfirm'),
+    [SyncAction.EnableApproval]: t('syncApprovalWarning'),
+    [SyncAction.Evict]: t('syncEvictConfirm', { name: button.dataset.deviceName || deviceId }),
+  };
+  const question = confirmations[action];
+  if (question && !confirm(question)) return;
+
+  button.disabled = true;
+  try {
+    const result = await chrome.runtime.sendMessage({
+      type: 'SYNC_V5_ACTION',
+      payload: { action, deviceId },
+    });
+    if (!result?.success) {
+      alert(t('syncActionFailed', { error: result?.error || '' }));
+    }
+  } finally {
+    await loadSyncV5();
+  }
+}
+
+// ==================== CHAINS ====================
+// Extra chains beside the default, and which chains carry each collection.
+
+/** What GET_SYNC_CHAINS answers. */
+interface ChainInfo {
+  chainId: string;
+  label: string;
+  isDefault: boolean;
+  deviceName: string;
+  running: boolean;
+  connected: boolean;
+  lastError: string;
+  devices: number;
+  lastSync: number | null;
+}
+
+interface CollectionInfo {
+  id: string;
+  name: string;
+  chains: string[];
+}
+
+let chainNames = new Map<string, string>();
+
+function chainName(chain: ChainInfo): string {
+  if (chain.label) return chain.label;
+  return chain.isDefault
+    ? t('syncChainDefault')
+    : t('syncChainUnnamed', { id: chain.chainId.slice(0, 8) });
+}
+
+async function loadChains(): Promise<void> {
+  const result = await chrome.runtime.sendMessage({ type: 'GET_SYNC_CHAINS' });
+  if (!result?.success) return;
+  const chains = result.chains as ChainInfo[];
+  chainNames = new Map(chains.map((chain) => [chain.chainId, chainName(chain)]));
+  renderChains(chains);
+  renderCollections(chains, result.collections as CollectionInfo[], result.locked === true);
+}
+
+function renderChains(chains: ChainInfo[]): void {
+  const list = document.getElementById('chains-list')!;
+  list.innerHTML = chains
+    .map((chain) => {
+      const meta = [
+        chain.isDefault ? t('syncChainDefault') : '',
+        chain.connected ? t('syncRelayOpen') : t('syncRelayClosed'),
+        t('syncChainDevices', { count: chain.devices }),
+        chain.lastSync
+          ? t('syncChainLastSync', { time: new Date(chain.lastSync).toLocaleString() })
+          : '',
+        chain.lastError,
+      ].filter(Boolean);
+      const leave = chain.isDefault
+        ? ''
+        : `<button class="btn btn-secondary btn-sm" data-leave-chain="${escapeHtml(chain.chainId)}">${escapeHtml(t('syncChainLeave'))}</button>`;
+      return `
+        <div class="device-card">
+          <div class="device-header">
+            <div class="device-info">
+              <div class="device-name">${escapeHtml(chainName(chain))}</div>
+              <div class="device-meta">${meta.map((item) => `<span class="badge">${escapeHtml(item)}</span>`).join(' ')}</div>
+            </div>
+            ${leave}
+          </div>
+        </div>`;
+    })
+    .join('');
+}
+
+function renderCollections(
+  chains: ChainInfo[],
+  collections: CollectionInfo[],
+  locked: boolean
+): void {
+  const list = document.getElementById('collections-list')!;
+  if (locked || collections.length === 0) {
+    list.innerHTML = `<p class="help-text">${escapeHtml(t(locked ? 'syncCollectionsLocked' : 'syncCollectionsEmpty'))}</p>`;
+    return;
+  }
+  list.innerHTML = collections
+    .map((collection) => {
+      const boxes = chains
+        .map((chain) => {
+          const checked = collection.chains.includes(chain.chainId) ? 'checked' : '';
+          return `<label class="radio-label"><input type="checkbox" data-folder-id="${escapeHtml(collection.id)}" data-folder-name="${escapeHtml(collection.name)}" data-chain-id="${escapeHtml(chain.chainId)}" ${checked} /> ${escapeHtml(chainName(chain))}</label>`;
+        })
+        .join('');
+      const names = collection.chains.map((id) => chainNames.get(id) || id.slice(0, 8));
+      const note =
+        names.length > 1
+          ? `<div class="warning-box">${escapeHtml(t('syncCollectionBridge', { chains: names.join(', ') }))}</div>`
+          : names.length === 0
+            ? `<p class="help-text">${escapeHtml(t('syncCollectionLocal'))}</p>`
+            : '';
+      return `
+        <div class="device-card">
+          <div class="device-name">${escapeHtml(collection.name)}</div>
+          <div class="device-meta">${boxes}</div>
+          ${note}
+        </div>`;
+    })
+    .join('');
+}
+
+async function onBindingChange(event: Event): Promise<void> {
+  const box = event.target as HTMLInputElement;
+  const { folderId, chainId, folderName } = box.dataset;
+  if (!folderId || !chainId) return;
+  const chain = chainNames.get(chainId) || chainId.slice(0, 8);
+  if (!box.checked && !confirm(t('syncUnbindConfirm', { name: folderName || '', chain }))) {
+    box.checked = true;
+    return;
+  }
+  const result = await chrome.runtime.sendMessage({
+    type: 'BIND_COLLECTION',
+    payload: { folderId, chainId, bound: box.checked },
+  });
+  if (!result?.success) {
+    alert(t('syncChainFailed', { error: result?.error || '' }));
+  }
+  await loadChains();
+}
+
+async function onLeaveChain(event: Event): Promise<void> {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-leave-chain]');
+  if (!button) return;
+  const chainId = button.dataset.leaveChain!;
+  if (
+    !confirm(t('syncChainLeaveConfirm', { name: chainNames.get(chainId) || chainId.slice(0, 8) }))
+  ) {
+    return;
+  }
+  const result = await chrome.runtime.sendMessage({
+    type: 'LEAVE_EXTRA_CHAIN',
+    payload: { chainId },
+  });
+  if (!result?.success) {
+    alert(t('syncChainFailed', { error: result?.error || '' }));
+  }
+  await loadChains();
+}
+
+async function onAddChain(event: SubmitEvent): Promise<void> {
+  event.preventDefault();
+  const form = event.target as HTMLFormElement;
+  const join = (event.submitter as HTMLButtonElement | null)?.name === 'join';
+  const data = new FormData(form);
+  const phraseBox = document.getElementById('new-chain-phrase')!;
+  const result = await chrome.runtime.sendMessage({
+    type: join ? 'JOIN_EXTRA_CHAIN' : 'CREATE_EXTRA_CHAIN',
+    payload: {
+      label: String(data.get('label') || ''),
+      mnemonic: join ? String(data.get('mnemonic') || '') : '',
+    },
+  });
+  if (!result?.success) {
+    alert(t('syncChainFailed', { error: result?.error || '' }));
+    return;
+  }
+  form.reset();
+  phraseBox.style.display = result.mnemonic ? 'block' : 'none';
+  phraseBox.innerHTML = result.mnemonic
+    ? `<strong>${escapeHtml(t('syncExtraChainCreated'))}</strong><code>${escapeHtml(result.mnemonic)}</code>`
+    : '';
+  await loadChains();
+}
+
+// ==================== SYNC HEALTH ====================
+// Relay health, peers, alerts and the journal. All of it stays on this device.
+
+/** What GET_SYNC_MONITOR answers. */
+interface MonitorInfo {
+  monitor: MonitorReport | null;
+  running?: boolean;
+  locked?: boolean;
+  legacy?: Array<{ name: string; lastSeen: number }>;
+}
+
+type V5Device = SyncOverview['devices'][number];
+
+const MINUTE_MS = 60 * 1000;
+const MONITOR_REFRESH_MS = 10000;
+
+const RELAY_STATE_KEYS: Record<RelayState, string> = {
+  [RelayState.Open]: 'syncRelayOpen',
+  [RelayState.Connecting]: 'syncRelayConnecting',
+  [RelayState.Closed]: 'syncRelayClosed',
+};
+
+const JOURNAL_KEYS: Record<JournalKind, string> = {
+  [JournalKind.DeviceJoined]: 'syncJournalDeviceJoined',
+  [JournalKind.DeviceEvicted]: 'syncJournalDeviceEvicted',
+  [JournalKind.EpochRotated]: 'syncJournalEpochRotated',
+  [JournalKind.SnapshotPublished]: 'syncJournalPublished',
+  [JournalKind.SnapshotMerged]: 'syncJournalMerged',
+  [JournalKind.ConflictsResolved]: 'syncJournalConflicts',
+  [JournalKind.RelayRejected]: 'syncJournalRejected',
+  [JournalKind.DivergenceDetected]: 'syncJournalDiverged',
+  [JournalKind.DivergenceCleared]: 'syncJournalConverged',
+};
+
+let monitorInterval: ReturnType<typeof setInterval> | null = null;
+let lastJournal: JournalEntry[] = [];
+
+async function loadMonitor(): Promise<void> {
+  try {
+    const [monitorResult, v5Result] = await Promise.all([
+      chrome.runtime.sendMessage({ type: 'GET_SYNC_MONITOR' }),
+      chrome.runtime.sendMessage({ type: 'GET_SYNC_V5_INFO' }),
+    ]);
+    if (!monitorResult?.success) return;
+    const info = monitorResult as MonitorInfo;
+    const v5 = v5Result?.success ? (v5Result.info as SyncV5Info | null) : null;
+    const devices = v5 && !('newer' in v5) ? v5.devices : [];
+    renderAlerts(info.monitor?.alerts ?? [], devices);
+    renderHealth(info, devices);
+  } catch (error) {
+    console.error('Failed to load sync health:', error);
+  }
+}
+
+// Journal entries carry an id prefix; the roster gives the name.
+function deviceName(id: string, devices: V5Device[]): string {
+  return devices.find((device) => device.id.startsWith(id))?.name || id.slice(0, 8);
+}
+
+function alertText(alert: SyncAlert, devices: V5Device[]): string {
+  const name = deviceName(alert.device || '', devices);
+  switch (alert.kind) {
+    case AlertKind.DeviceJoined:
+      return t('syncAlertJoined', { name });
+    case AlertKind.Divergence:
+      return t('syncAlertDiverged', { name, minutes: DIVERGENCE_ALERT_MS / MINUTE_MS });
+    case AlertKind.NoWrites:
+      return t('syncAlertNoWrites', { minutes: WRITE_ALERT_MS / MINUTE_MS });
+  }
+}
+
+function renderAlerts(alerts: SyncAlert[], devices: V5Device[]): void {
+  const el = document.getElementById('sync-alerts');
+  if (!el) return;
+  el.style.display = alerts.length > 0 ? 'flex' : 'none';
+  // Only the new-device alerts are dismissed; the others clear themselves.
+  const dismiss = alerts.some((alert) => alert.kind === AlertKind.DeviceJoined)
+    ? `<button id="dismiss-alerts-btn" class="btn btn-secondary btn-sm">${escapeHtml(t('syncAlertDismiss'))}</button>`
+    : '';
+  el.innerHTML =
+    alerts
+      .map((alert) => `<div class="warning-box">${escapeHtml(alertText(alert, devices))}</div>`)
+      .join('') + dismiss;
+}
+
+function renderHealth(info: MonitorInfo, devices: V5Device[]): void {
+  const relaysEl = document.getElementById('sync-health-relays');
+  const devicesEl = document.getElementById('sync-health-devices');
+  const journalEl = document.getElementById('sync-journal');
+  if (!relaysEl || !devicesEl || !journalEl) return;
+
+  const report = info.monitor;
+  lastJournal = report?.journal ?? [];
+  const relays = report?.relays ?? [];
+  relaysEl.innerHTML =
+    relays.length > 0
+      ? relays.map(relayRow).join('')
+      : `<p class="help-text">${escapeHtml(t('syncHealthNoRelays'))}</p>`;
+
+  const peers = report?.peers ?? {};
+  const rows = devices
+    .filter((device) => !device.self)
+    .map((device) => {
+      const seen = peers[device.id];
+      const meta = [
+        t(device.sync ? PEER_KEYS[device.sync] : 'syncPeerUnknown'),
+        seen ? t('syncDeviceLastSeen', { time: formatLastSeen(seen.at) }) : '',
+        seen ? t('syncDeviceProtocol', { version: seen.v }) : '',
+      ];
+      return healthRow(device.name, meta);
+    });
+  for (const device of info.legacy ?? []) {
+    const meta = [
+      t('syncDeviceLegacy'),
+      t('syncDeviceLastSeen', { time: formatLastSeen(device.lastSeen) }),
+    ];
+    rows.push(healthRow(device.name, meta));
+  }
+  devicesEl.innerHTML =
+    rows.join('') || `<p class="help-text">${escapeHtml(t('syncNoDevicesChain'))}</p>`;
+
+  if (info.locked) {
+    journalEl.innerHTML = `<pre class="empty">${escapeHtml(t('syncJournalLocked'))}</pre>`;
+    return;
+  }
+  journalEl.innerHTML =
+    lastJournal.length > 0
+      ? `<div class="log-container">${[...lastJournal]
+          .reverse()
+          .map((entry) => journalRow(entry, devices))
+          .join('')}</div>`
+      : `<pre class="empty">${escapeHtml(t('syncJournalEmpty'))}</pre>`;
+}
+
+function healthRow(title: string, meta: string[]): string {
+  const badges = meta
+    .filter(Boolean)
+    .map((text) => `<span class="badge">${escapeHtml(text)}</span>`)
+    .join('');
+  return `
+    <div class="device-card sync-health-row">
+      <div class="device-info">
+        <div class="device-name">${escapeHtml(title)}</div>
+        <div class="device-meta">${badges}</div>
+      </div>
+    </div>`;
+}
+
+function relayRow(relay: MonitorReport['relays'][number]): string {
+  const meta = [t(RELAY_STATE_KEYS[relay.state])];
+  if (relay.sent > 0) {
+    meta.push(t('syncRelayAckRate', { accepted: relay.accepted, sent: relay.sent }));
+  }
+  if (relay.rttMs !== null) {
+    meta.push(t('syncRelayLatency', { ms: relay.rttMs }));
+  }
+  if (relay.lastAcceptedAt) {
+    meta.push(t('syncRelayLastAccepted', { time: formatLastSeen(relay.lastAcceptedAt) }));
+  }
+  if (relay.lastRejection) {
+    const { at, reason } = relay.lastRejection;
+    meta.push(t('syncRelayLastRejection', { time: formatLastSeen(at), reason }));
+  }
+  return healthRow(relay.url, meta);
+}
+
+function journalRow(entry: JournalEntry, devices: V5Device[]): string {
+  const text = t(JOURNAL_KEYS[entry.kind], {
+    device: deviceName(entry.device || '', devices),
+    relay: entry.relay || '',
+    reason: entry.reason || '',
+    epoch: entry.epoch ?? 0,
+    passkeys: entry.passkeys ?? 0,
+    totp: entry.totp ?? 0,
+    folders: entry.folders ?? 0,
+    deletions: entry.deletions ?? 0,
+    conflicts: entry.conflicts ?? 0,
+    minutes: DIVERGENCE_ALERT_MS / MINUTE_MS,
+  });
+  const repeat = entry.repeat ? ` (${t('syncJournalRepeat', { count: entry.repeat })})` : '';
+  const time = new Date(entry.at).toLocaleString();
+  return `<div class="log-entry log-info"><span class="log-time">${escapeHtml(time)}</span> <span class="log-msg">${escapeHtml(text + repeat)}</span></div>`;
+}
+
+function exportJournal(): void {
+  const blob = new Blob([journalExport(lastJournal)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `fenko-vault-sync-journal-${new Date().toISOString().slice(0, 10)}.json`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+async function dismissAlerts(): Promise<void> {
+  await chrome.runtime.sendMessage({ type: 'DISMISS_SYNC_ALERTS' });
+  await loadMonitor();
 }
 
 async function loadDebugInfo(): Promise<void> {

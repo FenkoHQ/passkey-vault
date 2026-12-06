@@ -30,7 +30,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         // Pick the first stored passkey for the requested relying party. A fuller
         // UI would list candidates; this auto-selects, then verifies the user.
         let rpId = requestParameters.relyingPartyIdentifier
-        let matches = vault.loadPasskeys().filter { $0.rpId == rpId }
+        let matches = vault.loadPasskeys().filter { $0.rpId == rpId && $0.isSignable }
         guard let chosen = matches.first,
               let credID = Base64URL.decode(chosen.credentialId) else {
             extensionContext.cancelRequest(withError: ASExtensionError(.credentialIdentityNotFound))
@@ -71,7 +71,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                                    parameters: ASPasskeyCredentialRequestParameters? = nil,
                                    credentialID: Data) {
         let credIdB64 = Base64URL.encode(credentialID)
-        guard let passkey = vault.findPasskey(credentialId: credIdB64) else {
+        guard let passkey = vault.findPasskey(credentialId: credIdB64), passkey.isSignable else {
             extensionContext.cancelRequest(withError: ASExtensionError(.credentialIdentityNotFound))
             return
         }
@@ -90,8 +90,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     includeAttestedCredentialData: false, counter: updated.counter,
                     backupFlags: updated.backupFlagBits)
                 let signature = try WebAuthn.assertionSignature(
-                    privateKeyPKCS8B64: updated.privateKey,
-                    authenticatorData: authData, clientDataHash: clientDataHash)
+                    passkey: updated, authenticatorData: authData, clientDataHash: clientDataHash)
                 self.vault.upsert(updated)   // persist the bumped counter
 
                 let userHandle = updated.userId.flatMap(Base64URL.decode) ?? Data()
@@ -144,6 +143,7 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         record.backupEligible = true
         record.backupState = false
         record.backupSource = "created"
+        record.algorithm = -7 // COSE ES256
         vault.upsert(record)
 
         return ASPasskeyRegistrationCredential(
