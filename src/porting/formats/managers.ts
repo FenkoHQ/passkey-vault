@@ -10,6 +10,7 @@ import { FormatParser, ImportInput, ParsedImport, PortablePasskey, emptyImport }
 import { otpFromManagerField, otpFromUri } from '../otp';
 import { parseCsv, parseCsvGrid, csvHeaders, CsvRow } from '../csv';
 import { decodeBitwardenCredentialId } from '../../sync/credential-ids';
+import { protonPrivateKey } from './proton-passkey';
 
 type Json = Record<string, unknown>;
 
@@ -90,7 +91,9 @@ export const bitwardenJson: FormatParser = {
     const json = asObject(input.json) as Json;
 
     if (json.encrypted === true) {
-      throw new Error('This Bitwarden export is encrypted. Re-export with "Password protected" off.');
+      throw new Error(
+        'This Bitwarden export is encrypted. Re-export with "Password protected" off.'
+      );
     }
 
     asArray(json.items).forEach((raw, index) => {
@@ -276,6 +279,18 @@ export const protonPass: FormatParser = {
         asArray(content.passkeys).forEach((rawPasskey) => {
           const passkey = asObject(rawPasskey);
           if (!passkey?.content) return;
+
+          // The key sits inside Proton's own record; one unreadable passkey
+          // must not stop the others.
+          let privateKey: unknown;
+          try {
+            privateKey = protonPrivateKey(passkey.content);
+          } catch (error) {
+            const name = title || str(passkey.rpId || passkey.domain) || `Item ${index + 1}`;
+            result.warnings.push(`${name}: ${(error as Error).message}`);
+            return;
+          }
+
           result.passkeys.push(
             passkeyFrom({
               credentialId: str(passkey.credentialId),
@@ -283,7 +298,7 @@ export const protonPass: FormatParser = {
               userName: str(passkey.userName),
               userDisplayName: str(passkey.userDisplayName),
               userHandle: passkey.userHandle == null ? null : str(passkey.userHandle),
-              privateKey: passkey.content,
+              privateKey,
               createdAt: Number(passkey.createTime) * 1000 || Date.now(),
             })
           );
@@ -321,7 +336,9 @@ export const dashlaneJson: FormatParser = {
         const otp = otpFromManagerField(field, str(item.title || item.domain), str(item.login));
         if (otp) result.otp.push(otp);
       } catch (error) {
-        result.warnings.push(`${str(item.title) || `Item ${index + 1}`}: ${(error as Error).message}`);
+        result.warnings.push(
+          `${str(item.title) || `Item ${index + 1}`}: ${(error as Error).message}`
+        );
       }
     });
 
@@ -442,7 +459,9 @@ export const browserCsv: FormatParser = {
   extensions: ['.csv'],
 
   detect(input) {
-    return hasHeaders(input, ['name', 'url', 'username', 'password']) && !hasHeaders(input, ['totp']);
+    return (
+      hasHeaders(input, ['name', 'url', 'username', 'password']) && !hasHeaders(input, ['totp'])
+    );
   },
 
   parse() {

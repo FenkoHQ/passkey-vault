@@ -37,6 +37,39 @@ only a longer secret multiplies the number of guesses.
 - **Android and iOS** read and write the same backup format, with the same
   12-character minimum.
 
+### Security
+
+- The vault no longer keeps a log of every passkey you create or sign in with
+  in the extension's ordinary storage. That log named the site, the passkey
+  and the account, was written whether or not debug logging was on, and with a
+  PIN set sat outside the vault's encryption. It is now kept only while
+  console logging is on, only in memory, without the account name, and is
+  cleared when the vault locks. The log earlier versions saved is deleted when
+  you update.
+- A web page could make the vault fetch a Related Origin Requests file from any
+  host name it chose, including addresses on your own network. The vault now
+  only fetches from public Internet names, only for sites you let it handle,
+  never while it is locked, and only a few times per site.
+- Passkey site names are checked against the full Public Suffix List, as
+  Chrome does, so a page on a shared host such as github.io can no longer
+  create passkeys that would be offered on every other site there.
+- "Remove device" in sync settings now works. It takes the device off the list
+  for good, and says plainly that this does not cut it off: the device still
+  has your recovery phrase. To cut it off, start a new sync chain and join only
+  the devices you keep, which the page now offers to do. Device names and relay
+  addresses on the sync Debug tab are shown as plain text.
+
+### Fixed
+
+- Importing a Proton Pass export brings in its passkeys. They failed with
+  "Unrecognised private key encoding" while the 2FA codes imported.
+- Joining a sync chain refuses a recovery phrase whose first or last word is
+  wrong. Before, any 12 or 24 words from the list were accepted, and the
+  device joined a different, empty chain.
+- Sync settings warn when no other device is on a chain this device joined,
+  which is what a mistyped recovery phrase leads to. The warning names the
+  fix: leave sync and join again with the right words.
+
 ## [0.13.1] - 2026-12-06
 
 ### Added
@@ -127,6 +160,14 @@ only a longer secret multiplies the number of guesses.
   dialogs. A web page cannot read the account list or approve a request by
   scripting the dialog.
 - New sync recovery phrases no longer fail when the word list runs short.
+- When a site such as Teleport refuses an imported passkey because its synced
+  setting differs from the one it registered, the vault now helps fix it. If
+  you sign in again with the same passkey within three minutes, the passkey
+  picker offers to retry with the other setting and saves it if you accept.
+  For a passkey whose synced setting is a guess, the sign-in notice now says
+  "Passkey Sent" rather than "Signed In". When a site refuses a new passkey
+  because the vault already holds one for that account, the message now tells
+  you to remove the old passkey from the site first.
 
 ### Changed
 
