@@ -154,6 +154,20 @@ describe('Proton Pass passkeys', () => {
     expect(ready.passkeys[0]).toMatchObject({ rpId: 'github.com', publicKey: rawPublicKey });
   });
 
+  // Firefox imports a private key that lacks its public point but cannot
+  // export that point afterwards, so the importer must be handed all three.
+  it('hands over the public point with the private key', () => {
+    const parsed = parseImport('data.json', protonExport([protonContent('EC2', COSE_P256, jwk)]));
+
+    expect(parsed.passkeys[0].privateKey).toEqual({
+      kty: 'EC',
+      crv: 'P-256',
+      d: jwk.d,
+      x: jwk.x,
+      y: jwk.y,
+    });
+  });
+
   it('skips a key type the vault cannot hold and keeps the rest', async () => {
     const file = protonExport([
       protonContent('OKP', COSE_ED25519, jwk),
