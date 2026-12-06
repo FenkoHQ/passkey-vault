@@ -634,7 +634,11 @@ function renderSyncV5(info: SyncV5Info): void {
        <button class="btn btn-secondary btn-sm" data-sync-action="${SyncAction.EnableApproval}" ${disabled}>${escapeHtml(t('syncApprovalEnable'))}</button>`;
 
   const canManage = approval && self?.approved && info.running;
-  devicesEl.innerHTML = info.devices
+  // A mistyped recovery phrase joins a chain nobody else is on.
+  const alone = info.alone
+    ? `<div class="warning-box">${escapeHtml(t('syncAloneWarning'))}</div>`
+    : '';
+  const cards = info.devices
     .map((device) => {
       const pending = approval && !device.approved;
       const state = device.self
@@ -660,6 +664,7 @@ function renderSyncV5(info: SyncV5Info): void {
         </div>`;
     })
     .join('');
+  devicesEl.innerHTML = alone + cards;
 
   const keys = info.devices.map(
     (device) =>

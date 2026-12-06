@@ -28,6 +28,17 @@ All notable changes to Passkey Vault are documented here. The format follows
   the devices you keep, which the page now offers to do. Device names and relay
   addresses on the sync Debug tab are shown as plain text.
 
+### Fixed
+
+- Importing a Proton Pass export brings in its passkeys. They failed with
+  "Unrecognised private key encoding" while the 2FA codes imported.
+- Joining a sync chain refuses a recovery phrase whose first or last word is
+  wrong. Before, any 12 or 24 words from the list were accepted, and the
+  device joined a different, empty chain.
+- Sync settings warn when no other device is on a chain this device joined,
+  which is what a mistyped recovery phrase leads to. The warning names the
+  fix: leave sync and join again with the right words.
+
 ## [0.13.1] - 2026-12-06
 
 ### Added
@@ -118,6 +129,14 @@ All notable changes to Passkey Vault are documented here. The format follows
   dialogs. A web page cannot read the account list or approve a request by
   scripting the dialog.
 - New sync recovery phrases no longer fail when the word list runs short.
+- When a site such as Teleport refuses an imported passkey because its synced
+  setting differs from the one it registered, the vault now helps fix it. If
+  you sign in again with the same passkey within three minutes, the passkey
+  picker offers to retry with the other setting and saves it if you accept.
+  For a passkey whose synced setting is a guess, the sign-in notice now says
+  "Passkey Sent" rather than "Signed In". When a site refuses a new passkey
+  because the vault already holds one for that account, the message now tells
+  you to remove the old passkey from the site first.
 
 ### Changed
 

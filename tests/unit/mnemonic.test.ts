@@ -104,3 +104,44 @@ describe('generateMnemonic', () => {
     }
   });
 });
+
+// Issue #23: a wrong word that is still a list word used to pass, and the
+// device joined a different, empty chain.
+describe('validateMnemonic', () => {
+  const twelve = 'audit vanish execute note pledge rotate bundle stand regular burden reunion tide';
+  const twentyFour =
+    'school zero lens rule swift jeans afraid hand guilt estate vicious teach ' +
+    'pizza coffee hat enter foil sport notable regret pizza coffee hat flag';
+
+  /** The phrase with the word at `position` replaced by the list word `index`. */
+  const withWord = (phrase: string, position: number, index: number): string => {
+    const words = phrase.split(' ');
+    words[position] = wordAt(index);
+    return words.join(' ');
+  };
+
+  it.each([
+    ['12 words', twelve],
+    ['24 words', twentyFour],
+  ])('refuses a last word whose checksum bits are wrong (%s)', (_, phrase) => {
+    const last = phrase.split(' ').length - 1;
+    const original = phrase.split(' ')[last];
+    // The neighbouring list word differs in the lowest checksum bit only.
+    const index = Array.from({ length: 2046 }, (__, i) => wordAt(i)).indexOf(original) ^ 1;
+
+    const mistyped = withWord(phrase, last, index);
+
+    expect(hex(mnemonicToBytes(mistyped))).toBe(hex(mnemonicToBytes(phrase)));
+    expect(validateMnemonic(mistyped)).toBe(false);
+  });
+
+  it('refuses a first word that no longer matches the checksum', () => {
+    // 'audit' is word 120. Its top 8 bits are the first byte, so 112 flips
+    // the lowest of the four bits the checksum copies.
+    expect(validateMnemonic(withWord(twelve, 0, 112))).toBe(false);
+  });
+
+  it('accepts a phrase in capitals with stray spaces', () => {
+    expect(validateMnemonic(`  ${twelve.toUpperCase().replace(/ /g, '  ')} `)).toBe(true);
+  });
+});

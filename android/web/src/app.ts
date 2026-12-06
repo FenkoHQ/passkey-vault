@@ -2616,6 +2616,9 @@ const BRIDGE_REASONS: Record<BridgeEnd, string> = {
 
 const APPROVAL_WARNING =
   'Once device approval is on, your recovery phrase alone no longer adds a device or recovers synced data: a new device must be approved from one already approved. If you lose every approved device, only a backup brings your vault back. It cannot be turned off for this chain, and devices on older app versions stop syncing.';
+// A mistyped recovery phrase decodes to another seed, so to another chain.
+const ALONE_WARNING =
+  'No other device is on this sync chain. If you joined with a recovery phrase, check its words: a wrong word joins a different, empty chain. Leave sync and join again.';
 
 function peerLabel(sync: PeerSync | null): string {
   if (sync === PeerSync.InSync) return 'in sync';
@@ -2676,6 +2679,7 @@ function renderSyncV5(config: SyncConfig): string {
                <button id="enable-approval" type="button">Turn on device approval</button>`
         }
         <h3>Devices</h3>
+        ${view.alone ? `<p class="status warn">${escapeHtml(ALONE_WARNING)}</p>` : ''}
         <div class="stack">${devices || '<p class="muted">No v5 devices yet.</p>'}</div>
         <h3>Relay keys</h3>
         <p class="muted">For relays that only accept listed keys: each device above signs with its own key${v4Key ? ', and older versions use the chain key' : ''}.</p>
