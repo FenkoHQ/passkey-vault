@@ -6,7 +6,11 @@ All notable changes to Passkey Vault are documented here. The format follows
 
 ## [Unreleased]
 
-### Lock the vault with a passphrase
+## [0.14.0] - 2026-12-07
+
+### Changed
+
+The vault can now be locked with a passphrase, and its key is slower to guess.
 
 Anyone with a copy of your browser profile (a computer backup, a stolen disk,
 malware) could try every 6-digit PIN against the vault in about 11 seconds on
@@ -61,6 +65,14 @@ only a longer secret multiplies the number of guesses.
 
 ### Fixed
 
+- When a site such as Teleport refuses an imported passkey because its synced
+  setting differs from the one it registered, the vault now helps fix it. If
+  you sign in again with the same passkey within three minutes, the passkey
+  picker offers to retry with the other setting and saves it if you accept.
+  For a passkey whose synced setting is a guess, the sign-in notice now says
+  "Passkey Sent" rather than "Signed In". When a site refuses a new passkey
+  because the vault already holds one for that account, the message now tells
+  you to remove the old passkey from the site first.
 - Importing a Proton Pass export brings in its passkeys. They failed with
   "Unrecognised private key encoding" while the 2FA codes imported.
 - Joining a sync chain refuses a recovery phrase whose first or last word is
@@ -160,14 +172,6 @@ only a longer secret multiplies the number of guesses.
   dialogs. A web page cannot read the account list or approve a request by
   scripting the dialog.
 - New sync recovery phrases no longer fail when the word list runs short.
-- When a site such as Teleport refuses an imported passkey because its synced
-  setting differs from the one it registered, the vault now helps fix it. If
-  you sign in again with the same passkey within three minutes, the passkey
-  picker offers to retry with the other setting and saves it if you accept.
-  For a passkey whose synced setting is a guess, the sign-in notice now says
-  "Passkey Sent" rather than "Signed In". When a site refuses a new passkey
-  because the vault already holds one for that account, the message now tells
-  you to remove the old passkey from the site first.
 
 ### Changed
 
