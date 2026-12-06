@@ -8,11 +8,18 @@
  *                                  └──> MessagePack { key: <COSE key>, cid, rid, ... }
  *                                                     └──> par: [[label, value], ...]
  *
- * The COSE key's parameters carry the curve (-1) and the private scalar (-4),
- * RFC 9053 §7.1. The scalar is all the vault needs: it derives the rest.
+ * The COSE key's parameters carry the curve (-1), the public point (-2, -3)
+ * and the private scalar (-4), RFC 9053 §7.1. All three are handed on as a
+ * JWK: Firefox imports a private key without its public point, but then
+ * cannot export that point, which the vault needs to store.
  */
 
-import { decodeBase64Flexible, uint8ArrayToBase64 } from '../../utils/base64';
+import {
+  arrayBufferToBase64URL,
+  decodeBase64Flexible,
+  uint8ArrayToBase64,
+} from '../../utils/base64';
+import type { JwkLike } from '../keys';
 import { decodeMsgpack } from '../msgpack';
 
 const RECORD_VERSION = 1;
@@ -20,8 +27,12 @@ const KTY_EC2 = 'EC2';
 // COSE elliptic curve and key parameter labels (RFC 9053 §7.1).
 const COSE_CRV_P256 = 1;
 const COSE_EC2_CRV = -1;
+const COSE_EC2_X = -2;
+const COSE_EC2_Y = -3;
 const COSE_EC2_D = -4;
-const P256_SCALAR_BYTES = 32;
+const P256_FIELD_BYTES = 32;
+const JWK_KTY_EC = 'EC';
+const JWK_CRV_P256 = 'P-256';
 // DER SEQUENCE: the first byte of a PKCS#8 key, which older exports may hold.
 const DER_SEQUENCE = 0x30;
 const MAX_BYTE = 0xff;
@@ -83,9 +94,20 @@ function readRecord(bytes: Uint8Array): Fields {
   return key;
 }
 
+/** A 32-byte P-256 key parameter stored under an integer label. */
+function fieldParam(key: Fields, label: number): Uint8Array | null {
+  const bytes = asBytes(tagged(keyParam(key, label), 'bytes'));
+  return bytes?.length === P256_FIELD_BYTES ? bytes : null;
+}
+
+function base64Url(bytes: Uint8Array): string {
+  return arrayBufferToBase64URL(Uint8Array.from(bytes).buffer);
+}
+
 /**
- * The private key in a Proton Pass passkey's `content`, as a base64 P-256
- * scalar. A value that already is a PKCS#8 key is returned untouched.
+ * The private key in a Proton Pass passkey's `content`, as a P-256 JWK with
+ * its public point. A record without the point yields the bare scalar in
+ * base64. A value that already is a PKCS#8 key is returned untouched.
  */
 export function protonPrivateKey(content: unknown): unknown {
   if (typeof content !== 'string') {
@@ -111,9 +133,22 @@ export function protonPrivateKey(content: unknown): unknown {
     throw new Error(`Proton Pass passkey has a key type the vault cannot import (${String(kty)})`);
   }
 
-  const scalar = asBytes(tagged(keyParam(key, COSE_EC2_D), 'bytes'));
-  if (scalar?.length !== P256_SCALAR_BYTES) {
+  const scalar = fieldParam(key, COSE_EC2_D);
+  if (!scalar) {
     throw new Error('Proton Pass passkey record holds no private key');
   }
-  return uint8ArrayToBase64(scalar);
+
+  const x = fieldParam(key, COSE_EC2_X);
+  const y = fieldParam(key, COSE_EC2_Y);
+  if (!x || !y) {
+    return uint8ArrayToBase64(scalar);
+  }
+  const jwk: JwkLike = {
+    kty: JWK_KTY_EC,
+    crv: JWK_CRV_P256,
+    d: base64Url(scalar),
+    x: base64Url(x),
+    y: base64Url(y),
+  };
+  return jwk;
 }
