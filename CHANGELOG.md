@@ -6,6 +6,11 @@ All notable changes to Passkey Vault are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Importing a Proton Pass export brings in its passkeys. They failed with
+  "Unrecognised private key encoding" while the 2FA codes imported.
+
 ## [0.13.1] - 2026-12-06
 
 ### Added
