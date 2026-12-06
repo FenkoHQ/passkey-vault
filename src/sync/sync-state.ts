@@ -129,6 +129,12 @@ export interface SyncOverview {
     approved: boolean;
     sync: PeerSync | null;
   }>;
+  /**
+   * The relays were read and no other device is on a chain this device did
+   * not create. A mistyped recovery phrase lands here: it decodes to another
+   * seed, so to another, empty chain.
+   */
+  alone: boolean;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -350,6 +356,12 @@ export function describeSync(
     approved: roster.mode === ChainMode.Open || roster.approved.includes(card.id),
     sync: card.id === selfId ? null : (states[card.id] ?? null),
   }));
+
+  // A joined chain stays pending until the relays' enrolments are read.
+  const settled = !state.bridge.pending;
+  const createdHere = state.bridge.reason === BridgeEnd.NewChain;
+  const hasPeer = known.length > 0 || devices.some((device) => !device.self);
+
   return {
     mode: roster.mode,
     bridge: {
@@ -358,5 +370,6 @@ export function describeSync(
       waiting: known.filter((id) => !state.upgraded.includes(id)).length,
     },
     devices,
+    alone: settled && !createdHere && !hasPeer,
   };
 }
