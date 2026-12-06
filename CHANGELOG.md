@@ -8,6 +8,8 @@ All notable changes to Passkey Vault are documented here. The format follows
 
 ### Fixed
 
+- Importing a Proton Pass export brings in its passkeys. They failed with
+  "Unrecognised private key encoding" while the 2FA codes imported.
 - Joining a sync chain refuses a recovery phrase whose first or last word is
   wrong. Before, any 12 or 24 words from the list were accepted, and the
   device joined a different, empty chain.
