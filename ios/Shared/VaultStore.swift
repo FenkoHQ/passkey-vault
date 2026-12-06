@@ -141,12 +141,15 @@ final class VaultStore {
         }
         config["deletions"] = Array(deletions.values)
         config.removeValue(forKey: "syncSalt")
+        // Drops: records unshared from every sync chain this device is on. The web
+        // app owns the list, so the newest config's list wins; they remove like deletions.
+        let removals = Array(deletions.values) + (config["drops"] as? [[String: Any]] ?? [])
         // Save deletion history first, including when the WebView omits records.
         defaults.set(json(config), forKey: Key.syncConfig)
         defaults.set(mergeEntries(defaults.string(forKey: Key.passkeys) ?? "[]",
-                                 passkeys ?? "[]", Array(deletions.values), "passkey"), forKey: Key.passkeys)
+                                 passkeys ?? "[]", removals, "passkey"), forKey: Key.passkeys)
         defaults.set(mergeEntries(defaults.string(forKey: Key.totp) ?? "[]",
-                                 totp ?? "[]", Array(deletions.values), "totp"), forKey: Key.totp)
+                                 totp ?? "[]", removals, "totp"), forKey: Key.totp)
         if let syncDevices { defaults.set(syncDevices, forKey: Key.syncDevices) }
         if let customRelays { defaults.set(customRelays, forKey: Key.customRelays) }
         updateCredentialIdentities()
@@ -212,6 +215,15 @@ final class VaultStore {
         return merged
     }
 
+    /// A passkey's key type never changes: a copy from a build that predates
+    /// the field must not erase it. Mirrors carryAlgorithm() in src/sync/merge.ts.
+    private func carryAlgorithm(_ winner: [String: Any], _ other: [String: Any]) -> [String: Any] {
+        guard winner["algorithm"] == nil, let algorithm = other["algorithm"] else { return winner }
+        var merged = winner
+        merged["algorithm"] = algorithm
+        return merged
+    }
+
     private func mergeEntries(_ local: String, _ incoming: String,
                               _ deletions: [[String: Any]], _ kind: String) -> String {
         var records: [String: [String: Any]] = [:]
@@ -222,7 +234,8 @@ final class VaultStore {
                 guard let current = records[id] else { records[id] = item; continue }
                 let newer = revision(item) > revision(current) ||
                     (revision(item) == revision(current) && recordOrder(item) > recordOrder(current))
-                var winner = carryBackupFields(newer ? item : current, newer ? current : item)
+                var winner = carryAlgorithm(carryBackupFields(newer ? item : current, newer ? current : item),
+                                            newer ? current : item)
                 winner["counter"] = max(item["counter"] as? Int ?? 0, current["counter"] as? Int ?? 0)
                 records[id] = winner
             }
@@ -240,7 +253,8 @@ final class VaultStore {
     func updateCredentialIdentities(_ passkeys: [PasskeyRecord]? = nil) {
         let records = passkeys ?? loadPasskeys()
         let identities: [ASCredentialIdentity] = records.compactMap { record in
-            guard let credID = Base64URL.decode(record.credentialId) else { return nil }
+            // Only offer what the native signer can use (ES256, ML-DSA-44, ML-DSA-65).
+            guard record.isSignable, let credID = Base64URL.decode(record.credentialId) else { return nil }
             let userHandle = record.userId.flatMap(Base64URL.decode) ?? Data()
             return ASPasskeyCredentialIdentity(
                 relyingPartyIdentifier: record.rpId,

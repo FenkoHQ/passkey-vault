@@ -32,7 +32,10 @@ before(async () => {
   browserCode = await bundle('src/sync/sync-service.ts', '');
   storageCode = await bundle('src/crypto/secure-storage.ts', '');
   kdfCode = await bundle('src/crypto/kdf.ts', '');
-  backupCode = await bundle('src/crypto/backup-crypto.ts', '');
+  backupCode = await bundle(
+    'src/crypto/backup-crypto.ts',
+    "\nexport { buildBackup, buildEnvelope, readEnvelope } from '../porting/backup-format';"
+  );
   backgroundCode = await bundle(
     'src/background/background.ts',
     '\nexport { BackgroundService };',
@@ -40,7 +43,7 @@ before(async () => {
   );
   mobileCode = await bundle(
     'android/web/src/app.ts',
-    '\nrender = () => {}; export { AndroidSync, getPasskeys, setPasskeys, getTotpEntries, setTotpEntries, mergeNativeSnapshot, restoreFromBin, getSyncConfig, issueHotpCode, state, exportBackup, importVault };',
+    '\nrender = () => {}; export { AndroidSync, getPasskeys, setPasskeys, getTotpEntries, setTotpEntries, mergeNativeSnapshot, restoreFromBin, getSyncConfig, issueHotpCode, importVault, exportBackup, exportVault, exportEncryptedVault, getFolderState, setFolderState, state };',
     'void boot().catch'
   );
 });
@@ -239,6 +242,9 @@ async function clients() {
   const bg = env(backgroundCode);
   const owner = Object.create(bg.api.BackgroundService.prototype);
   owner.vaultJobs = Promise.resolve();
+  // Object.create skips field initializers.
+  owner.extraSyncs = new Map();
+  owner.extraPublished = new Map();
   let records = [];
   owner.loadPasskeys = async () => records;
   owner.savePasskeys = async (value) => {
@@ -628,6 +634,9 @@ function syncOwner() {
   const relays = unreachableRelays(backgroundCode);
   const owner = Object.create(relays.e.api.BackgroundService.prototype);
   owner.vaultJobs = Promise.resolve();
+  // Object.create skips field initializers.
+  owner.extraSyncs = new Map();
+  owner.extraPublished = new Map();
   owner.syncStatus = { pendingChanges: 0, lastError: 'Relay rejected update' };
   owner.loadPasskeys = async () => [passkey];
   const { seedHash, ...publicConfig } = config;
@@ -668,6 +677,9 @@ test('browser HOTP next-code advances, persists and publishes the counter', asyn
   const e = env(backgroundCode);
   const owner = Object.create(e.api.BackgroundService.prototype);
   owner.vaultJobs = Promise.resolve();
+  // Object.create skips field initializers.
+  owner.extraSyncs = new Map();
+  owner.extraPublished = new Map();
   owner.syncStatus = { pendingChanges: 0 };
   owner.updateSyncStatus = async (update) =>
     Object.assign(
@@ -712,6 +724,9 @@ test('a stalled sync request does not block a passkey lookup', async () => {
   const e = env(backgroundCode);
   const owner = Object.create(e.api.BackgroundService.prototype);
   owner.vaultJobs = Promise.resolve();
+  // Object.create skips field initializers.
+  owner.extraSyncs = new Map();
+  owner.extraPublished = new Map();
   let release;
   owner.handleTriggerSync = () =>
     new Promise((resolve) => {
@@ -911,6 +926,9 @@ for (const fixture of require('./merge-fixtures.json')) {
       assert.equal(e.api.getPasskeys()[0].counter, fixture.counter);
       if ('backupEligible' in fixture) {
         assert.equal(e.api.getPasskeys()[0].backupEligible, fixture.backupEligible);
+      }
+      if ('algorithm' in fixture) {
+        assert.equal(e.api.getPasskeys()[0].algorithm, fixture.algorithm);
       }
     }
   });
@@ -1161,6 +1179,9 @@ test('messages wait for the restored session before checking the lock', async ()
   const e = env(backgroundCode);
   const owner = Object.create(e.api.BackgroundService.prototype);
   owner.vaultJobs = Promise.resolve();
+  // Object.create skips field initializers.
+  owner.extraSyncs = new Map();
+  owner.extraPublished = new Map();
   let restore;
   owner.sessionRestored = new Promise((resolve) => {
     restore = resolve;
@@ -1260,6 +1281,9 @@ async function backgroundWithVault(records, stored = {}) {
     Object.entries(items).forEach(([key, value]) => values.set(key, value));
   const owner = Object.create(e.api.BackgroundService.prototype);
   owner.vaultJobs = Promise.resolve();
+  // Object.create skips field initializers.
+  owner.extraSyncs = new Map();
+  owner.extraPublished = new Map();
   owner.loadPasskeys = async () => records;
   owner.savePasskeys = async (next) => {
     records = next;
@@ -1363,6 +1387,7 @@ test('a new passkey records the flags it registered with', async () => {
   assert.equal(created.backupEligible, true);
   assert.equal(created.backupState, false);
   assert.equal(created.backupSource, 'created');
+  assert.equal(created.algorithm, -7);
   const attestedFlags = Buffer.from(response.credential.response.authenticatorData, 'base64')[32];
   assert.equal(attestedFlags & (BE | BS), BE);
 });
@@ -1390,130 +1415,277 @@ test('the per-passkey switch sets both flags, marks the choice and bumps the rev
   assert.ok(record.updatedAt > 5);
 });
 
+// Mobile backups: the shared v2 format, v1 files, and refusal of newer ones.
+function mobileWithBridge() {
+  const e = env(mobileCode);
+  const saved = [];
+  const toasts = [];
+  e.context.AndroidBridge = {
+    copyText() {},
+    toast: (message) => toasts.push(message),
+    saveFile: (name, mime, content) => saved.push(JSON.parse(content)),
+  };
+  return { ...e, saved, toasts };
+}
+
+const backupPasskey = {
+  ...passkey,
+  credentialId: 'p',
+  user: { id: null, name: 'a', displayName: 'a' },
+};
+const backupTotp = {
+  id: 't',
+  type: 'totp',
+  issuer: 'GitHub',
+  account: 'a',
+  secretB64: 'SGk=',
+  algorithm: 'SHA1',
+  digits: 6,
+  period: 30,
+  counter: 0,
+  createdAt: 1,
+};
+const syncOff = { enabled: false, chainId: null, deviceId: null, deviceName: null, seedHash: null };
+
+async function mobileEncrypt(password, plaintext) {
+  const salt = webcrypto.getRandomValues(new Uint8Array(32));
+  const iv = webcrypto.getRandomValues(new Uint8Array(12));
+  const material = await webcrypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  );
+  const key = await webcrypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt']
+  );
+  const data = await webcrypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, Buffer.from(plaintext));
+  const b64 = (bytes) => Buffer.from(bytes).toString('base64');
+  return { data: b64(new Uint8Array(data)), iv: b64(iv), salt: b64(salt) };
+}
+
+test('mobile imports a v1 Android plain backup', async () => {
+  const m = mobileWithBridge();
+  await m.api.importVault(
+    JSON.stringify({
+      version: 'fenko-vault-android-0.1.0',
+      exportType: 'full',
+      exportedAt: 1,
+      passkeys: [backupPasskey],
+      totpEntries: [backupTotp],
+      deletions: [],
+      syncConfig: syncOff,
+      syncDevices: null,
+      customRelays: ['wss://relay.example'],
+    })
+  );
+  assert.equal(m.api.getPasskeys().length, 1);
+  assert.equal(m.api.getTotpEntries().length, 1);
+  assert.deepEqual(JSON.parse(m.storage.get('custom_relays')), ['wss://relay.example']);
+});
+
+test('mobile imports v1 encrypted backups from Android and from the extension', async () => {
+  const inner = {
+    version: '1.0',
+    exportType: 'full',
+    passkeys: [backupPasskey],
+    totpEntries: [backupTotp],
+  };
+  const sealed = await mobileEncrypt('pw-123456', JSON.stringify(inner));
+  const android = { encrypted: true, version: '1.0', algorithm: 'AES-256-GCM', ...sealed };
+  const extension = { ...android, passkeyCount: 1, totpCount: 1 };
+  for (const file of [android, extension]) {
+    const m = mobileWithBridge();
+    m.api.state.importPassword = 'pw-123456';
+    await m.api.importVault(JSON.stringify(file));
+    assert.equal(m.api.getPasskeys().length, 1);
+    assert.equal(m.api.getTotpEntries().length, 1);
+  }
+});
+
+test('mobile v2 exports round-trip, plain and encrypted', async () => {
+  const source = mobileWithBridge();
+  source.api.setPasskeys([{ ...backupPasskey, algorithm: -7 }]);
+  source.api.setTotpEntries([backupTotp]);
+  source.api.exportVault();
+  await source.api.exportEncryptedVault('pw-123456');
+  const [plain, envelope] = source.saved;
+
+  assert.equal(plain.format, 'fenko-vault-backup');
+  assert.equal(plain.formatVersion, 2);
+  assert.equal(plain.app.platform, 'android');
+  assert.equal(plain.passkeys, undefined);
+  assert.equal(envelope.encrypted, undefined);
+  assert.deepEqual(
+    { ...envelope.encryption, salt: undefined, iv: undefined },
+    { kdf: 'scrypt', N: 131072, r: 8, p: 1, cipher: 'AES-256-GCM', salt: undefined, iv: undefined }
+  );
+
+  for (const file of [plain, envelope]) {
+    const target = mobileWithBridge();
+    target.api.state.importPassword = 'pw-123456';
+    await target.api.importVault(JSON.stringify(file));
+    assert.equal(target.api.getPasskeys()[0].algorithm, -7);
+    assert.equal(target.api.getTotpEntries().length, 1);
+  }
+});
+
+test('mobile refuses a newer backup format and imports nothing', async () => {
+  const source = mobileWithBridge();
+  source.api.setPasskeys([backupPasskey]);
+  source.api.exportVault();
+  await source.api.exportEncryptedVault('pw-123456');
+
+  for (const file of source.saved) {
+    const target = mobileWithBridge();
+    target.api.state.importPassword = 'pw-123456';
+    await target.api.importVault(JSON.stringify({ ...file, formatVersion: 3 }));
+    assert.equal(target.api.getPasskeys().length, 0);
+    assert.equal(target.storage.get('sync_deletions'), undefined);
+    assert.match(target.toasts.at(-1), /newer version of Fenko Vault/);
+  }
+});
+
+test('mobile backups carry folders; a v1 backup leaves records at the root', async () => {
+  const folders = {
+    folders: [{ id: 'work', name: 'Work', parentId: null, createdAt: 1, updatedAt: 2 }],
+    memberships: [{ recordKind: 'totp', recordId: 't', folderId: 'work', updatedAt: 3 }],
+  };
+  const source = mobileWithBridge();
+  source.api.setTotpEntries([backupTotp]);
+  source.api.setFolderState(folders);
+  source.api.exportVault();
+  await source.api.exportEncryptedVault('pw-123456');
+
+  for (const file of source.saved) {
+    assert.equal(file.passkeys, undefined);
+    const target = mobileWithBridge();
+    target.api.state.importPassword = 'pw-123456';
+    await target.api.importVault(JSON.stringify(file));
+    const restored = target.api.getFolderState();
+    assert.deepEqual(JSON.parse(JSON.stringify(restored.folders.map((f) => f.name))), ['Work']);
+    assert.equal(restored.memberships[0].folderId, 'work');
+  }
+
+  const v1 = mobileWithBridge();
+  await v1.api.importVault(
+    JSON.stringify({
+      version: 'fenko-vault-android-0.1.0',
+      passkeys: [],
+      totpEntries: [backupTotp],
+    })
+  );
+  assert.equal(v1.api.getTotpEntries().length, 1);
+  assert.equal(v1.api.getFolderState().memberships.length, 0);
+});
+
+test('mobile skips passkeys with an unknown algorithm and keeps the rest', async () => {
+  const m = mobileWithBridge();
+  await m.api.importVault(
+    JSON.stringify({
+      format: 'fenko-vault-backup',
+      formatVersion: 2,
+      app: { platform: 'test', version: '0' },
+      vault: {
+        passkeys: [
+          backupPasskey,
+          { ...backupPasskey, id: 'ed', credentialId: 'ed', algorithm: -8 },
+        ],
+        totpEntries: [],
+      },
+    })
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(m.api.getPasskeys().map((p) => p.id))), ['p']);
+  assert.match(m.toasts.at(-1), /Skipped 1 passkey/);
+});
+
 // Encrypted backups move between the extension and the mobile apps both ways.
 // The mobile side runs app.ts's own export and import; the extension side
 // runs src/crypto/backup-crypto.ts and builds the file the way popup.ts does.
-function mobileBackups() {
-  const e = env(mobileCode);
-  const saved = [];
-  e.context.AndroidBridge = {
-    copyText() {},
-    toast() {},
-    saveFile: (_name, _mime, content) => saved.push(content),
-  };
-  const status = () => e.api.state.status;
-  return { ...e, saved, status };
-}
-const backupPasskey = {
-  id: 'bk',
-  credentialId: 'bk',
-  rpId: 'example.com',
-  privateKey: 'pk',
-  counter: 0,
-};
+const TEST_APP = { platform: 'test', version: '0' };
 
 test('a backup encrypted on mobile records scrypt and opens in the extension', async () => {
-  const m = mobileBackups();
+  const m = mobileWithBridge();
   m.api.setPasskeys([backupPasskey]);
   Object.assign(m.api.state, {
     exportPassword: 'mobile backup passphrase',
     exportPasswordConfirm: 'mobile backup passphrase',
   });
   await m.api.exportBackup();
-  assert.equal(m.saved.length, 1, m.status());
-  const file = JSON.parse(m.saved[0]);
-  assert.equal(file.kdf, 'scrypt');
-  assert.deepEqual(file.kdfParams, { N: 131072, r: 8, p: 1 });
-  assert.equal(file.algorithm, 'AES-256-GCM');
+  assert.equal(m.saved.length, 1, m.toasts.at(-1));
+  const [file] = m.saved;
+  assert.equal(file.formatVersion, 2);
+  assert.equal(file.encryption.kdf, 'scrypt');
+  assert.equal(file.encryption.N, 131072);
 
-  // What src/ui/import.ts forwards from the file to DECRYPT_BACKUP.
+  // What src/ui/import.ts reads from the file and forwards to DECRYPT_BACKUP.
   const x = env(backupCode).api;
-  assert.equal(x.isEncryptedBackup(file), true);
-  const { data, iv, salt, algorithm, kdf, kdfParams } = file;
-  const plain = JSON.parse(
-    await x.decryptBackup({ data, iv, salt, algorithm, kdf, kdfParams }, 'mobile backup passphrase')
-  );
-  assert.equal(plain.passkeys[0].privateKey, 'pk');
+  const plain = JSON.parse(await x.decryptBackup(x.readEnvelope(file), 'mobile backup passphrase'));
+  assert.equal(plain.vault.passkeys[0].privateKey, backupPasskey.privateKey);
 });
 
 test('a backup encrypted in the extension imports on mobile', async () => {
   const x = env(backupCode).api;
-  const plaintext = JSON.stringify({
-    version: '1.0',
-    exportType: 'full',
-    passkeys: [backupPasskey],
-    totpEntries: [],
-  });
-  const encrypted = await x.encryptBackup(plaintext, 'extension backup words');
-  // The header popup.ts writes around ENCRYPT_BACKUP's result.
-  const file = {
-    encrypted: true,
-    version: '1.0',
-    exportedAt: new Date().toISOString(),
-    passkeyCount: 1,
-    totpCount: 0,
-    algorithm: encrypted.algorithm,
-    kdf: encrypted.kdf,
-    kdfParams: encrypted.kdfParams,
-    salt: encrypted.salt,
-    iv: encrypted.iv,
-    data: encrypted.data,
-  };
-  const m = mobileBackups();
+  const plaintext = JSON.stringify(
+    x.buildBackup({ passkeys: [backupPasskey], totpEntries: [] }, TEST_APP)
+  );
+  const file = x.buildEnvelope(
+    await x.encryptBackup(plaintext, 'extension backup words'),
+    TEST_APP
+  );
+  assert.equal(file.encryption.kdf, 'scrypt');
+
+  const m = mobileWithBridge();
   m.api.state.importPassword = 'extension backup words';
   await m.api.importVault(JSON.stringify(file));
-  assert.equal(m.api.getPasskeys()[0]?.privateKey, 'pk', m.status());
+  assert.equal(m.api.getPasskeys()[0]?.privateKey, backupPasskey.privateKey, m.toasts.at(-1));
 });
 
-test('mobile still imports a backup from before KDF records', async () => {
-  const nodeCrypto = require('node:crypto');
-  const salt = nodeCrypto.randomBytes(32);
-  const iv = nodeCrypto.randomBytes(12);
-  const key = nodeCrypto.pbkdf2Sync('old8char', salt, 100000, 32, 'sha256');
-  const cipher = nodeCrypto.createCipheriv('aes-256-gcm', key, iv);
-  const plaintext = JSON.stringify({ passkeys: [backupPasskey], totpEntries: [] });
-  const body = Buffer.concat([
-    cipher.update(plaintext, 'utf8'),
-    cipher.final(),
-    cipher.getAuthTag(),
-  ]);
-  const file = {
-    encrypted: true,
-    version: '1.0',
-    data: body.toString('base64'),
-    iv: iv.toString('base64'),
-    salt: salt.toString('base64'),
-    algorithm: 'AES-256-GCM',
-  };
-  const m = mobileBackups();
-  m.api.state.importPassword = 'old8char';
-  await m.api.importVault(JSON.stringify(file));
-  assert.equal(m.api.getPasskeys()[0]?.privateKey, 'pk', m.status());
+test('mobile imports the encrypted exports the released extension wrote', async () => {
+  const released = JSON.parse(
+    require('node:fs').readFileSync(
+      require('node:path').join(__dirname, '../fixtures/released-backups.json'),
+      'utf8'
+    )
+  );
+  for (const file of [released.extension_0_12, released.extension_0_13]) {
+    const m = mobileWithBridge();
+    m.api.state.importPassword = released.password;
+    await m.api.importVault(JSON.stringify(file));
+    assert.equal(m.api.getPasskeys()[0]?.id, released.passkey.id, m.toasts.at(-1));
+    assert.equal(m.api.getTotpEntries()[0]?.id, released.totp.id);
+  }
 });
 
 test('mobile says a backup from a newer version needs an update, not a password', async () => {
   const x = env(backupCode).api;
-  const file = {
-    encrypted: true,
-    ...(await x.encryptBackup('{}', 'extension backup words')),
-    kdf: 'argon2id',
-    kdfParams: { m: 65536, t: 3, p: 1 },
-  };
-  const m = mobileBackups();
-  m.api.state.importPassword = 'extension backup words';
-  await m.api.importVault(JSON.stringify(file));
-  assert.match(m.status(), /newer version/);
+  const file = x.buildEnvelope(await x.encryptBackup('{}', 'extension backup words'), TEST_APP);
+  const crafted = [
+    { ...file.encryption, kdf: 'argon2id', m: 65536, t: 3 },
+    { ...file.encryption, N: 2 ** 22 },
+  ];
+  for (const encryption of crafted) {
+    const m = mobileWithBridge();
+    m.api.state.importPassword = 'extension backup words';
+    await m.api.importVault(JSON.stringify({ ...file, encryption }));
+    assert.match(m.toasts.at(-1), /newer version/);
+  }
+
+  const m = mobileWithBridge();
   m.api.state.importPassword = 'not the password';
-  await m.api.importVault(
-    JSON.stringify({ ...file, kdf: 'scrypt', kdfParams: { N: 1024, r: 8, p: 1 } })
-  );
-  assert.match(m.status(), /Wrong password/);
+  await m.api.importVault(JSON.stringify(file));
+  assert.match(m.toasts.at(-1), /Wrong password/);
 });
 
 test('mobile refuses a backup password under 12 characters', async () => {
-  const m = mobileBackups();
+  const m = mobileWithBridge();
   Object.assign(m.api.state, { exportPassword: 'short pass', exportPasswordConfirm: 'short pass' });
   await m.api.exportBackup();
   assert.equal(m.saved.length, 0);
-  assert.match(m.status(), /at least 12 characters/);
+  assert.match(m.toasts.at(-1), /at least 12 characters/);
 });

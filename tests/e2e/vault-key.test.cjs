@@ -246,8 +246,13 @@ test('encrypts a backup with scrypt in the worker and decrypts it again', async 
   timings.backupEncrypt = Math.round(result.encryptMs);
   timings.backupDecrypt = Math.round(result.decryptMs);
   assert.equal(result.enc.success, true);
-  assert.equal(result.enc.encrypted.kdf, 'scrypt');
-  assert.deepEqual(result.enc.encrypted.kdfParams, { N: 131072, r: 8, p: 1 });
+  assert.deepEqual(result.enc.encrypted.kdf, {
+    kdf: 'scrypt',
+    N: 131072,
+    r: 8,
+    p: 1,
+    cipher: 'AES-256-GCM',
+  });
   assert.deepEqual(result.dec, { success: true, data: result.plaintext });
   await popup.close();
 });

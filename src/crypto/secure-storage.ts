@@ -30,6 +30,9 @@ const STORAGE_KEYS = {
   ENCRYPTED_SYNC_CONFIG: 'passext_encrypted_sync_config',
   ENCRYPTED_PASSKEYS: 'passext_encrypted_passkeys',
   ENCRYPTED_TOTP_ENTRIES: 'passext_encrypted_totp_entries',
+  ENCRYPTED_FOLDERS: 'passext_encrypted_folders',
+  ENCRYPTED_SYNC_JOURNAL: 'passext_encrypted_sync_journal',
+  ENCRYPTED_CHAIN_SEEDS: 'passext_encrypted_chain_seeds',
   /** How the vault key is derived from the PIN: a KdfSpec, `{ kdf, params, salt }`. */
   VAULT_KDF: 'passext_vault_kdf',
   /**
@@ -48,6 +51,9 @@ const ENCRYPTED_BLOB_KEYS = [
   STORAGE_KEYS.ENCRYPTED_SYNC_CONFIG,
   STORAGE_KEYS.ENCRYPTED_PASSKEYS,
   STORAGE_KEYS.ENCRYPTED_TOTP_ENTRIES,
+  STORAGE_KEYS.ENCRYPTED_FOLDERS,
+  STORAGE_KEYS.ENCRYPTED_SYNC_JOURNAL,
+  STORAGE_KEYS.ENCRYPTED_CHAIN_SEEDS,
 ] as const;
 
 /** Everything that makes up the encrypted vault, for removal. */
@@ -103,7 +109,13 @@ export interface SecureStorageConfig {
 export interface DecryptedVault {
   passkeys: Record<string, unknown>[];
   totpEntries: Record<string, unknown>[];
+  /** Folders and membership; null when the vault never had any. */
+  folders: Record<string, unknown> | null;
   syncConfig: SecureStorageConfig | null;
+  /** The local sync journal; null when there is none. */
+  syncJournal: Record<string, unknown> | null;
+  /** Seeds of extra sync chains by chain id; null when there are none. */
+  chainSeeds: Record<string, string> | null;
 }
 
 export interface EncryptedData {
@@ -737,6 +749,88 @@ export class SecureStorage {
     return false;
   }
 
+  /** Folders and membership as one blob, so the two always land together. */
+  async storeFolders(
+    folders: Record<string, unknown>,
+    activity = StorageActivity.Record
+  ): Promise<void> {
+    this.ensureUnlocked();
+    return this.exclusive(() =>
+      this.writeBlob(STORAGE_KEYS.ENCRYPTED_FOLDERS, JSON.stringify(folders), {}, activity)
+    );
+  }
+
+  /** Null when absent or unreadable; callers treat that as no folders. */
+  async getFolders(activity = StorageActivity.Record): Promise<Record<string, unknown> | null> {
+    this.ensureUnlocked();
+    return this.exclusive(async () => {
+      try {
+        const folders = await this.readEncrypted<Record<string, unknown>>(
+          STORAGE_KEYS.ENCRYPTED_FOLDERS
+        );
+        this.recordActivity(activity);
+        return folders;
+      } catch (error) {
+        console.error('Failed to decrypt folders:', error);
+        return null;
+      }
+    });
+  }
+
+  /** The local sync journal, kept like the vault records. */
+  async storeSyncJournal(journal: Record<string, unknown>): Promise<void> {
+    this.ensureUnlocked();
+    return this.exclusive(() =>
+      this.writeBlob(
+        STORAGE_KEYS.ENCRYPTED_SYNC_JOURNAL,
+        JSON.stringify(journal),
+        {},
+        StorageActivity.Maintenance
+      )
+    );
+  }
+
+  /** Null when absent or unreadable; callers start a new journal then. */
+  async getSyncJournal(): Promise<Record<string, unknown> | null> {
+    this.ensureUnlocked();
+    return this.exclusive(() => this.readSyncJournal());
+  }
+
+  /** getSyncJournal() for a job that already holds the storage queue. */
+  private async readSyncJournal(): Promise<Record<string, unknown> | null> {
+    try {
+      return await this.readEncrypted<Record<string, unknown>>(STORAGE_KEYS.ENCRYPTED_SYNC_JOURNAL);
+    } catch {
+      return null;
+    }
+  }
+
+  deleteSyncJournal(): Promise<void> {
+    return this.exclusive(() => chrome.storage.local.remove(STORAGE_KEYS.ENCRYPTED_SYNC_JOURNAL));
+  }
+
+  /** Seeds of extra sync chains, by chain id. They derive chain keys like the main seed. */
+  async storeChainSeeds(seeds: Record<string, string>): Promise<void> {
+    this.ensureUnlocked();
+    return this.exclusive(() =>
+      this.writeBlob(
+        STORAGE_KEYS.ENCRYPTED_CHAIN_SEEDS,
+        JSON.stringify(seeds),
+        {},
+        StorageActivity.Maintenance
+      )
+    );
+  }
+
+  /** Empty when absent; throws when present but unreadable, so a save cannot drop seeds. */
+  async getChainSeeds(): Promise<Record<string, string>> {
+    this.ensureUnlocked();
+    return this.exclusive(
+      async () =>
+        (await this.readEncrypted<Record<string, string>>(STORAGE_KEYS.ENCRYPTED_CHAIN_SEEDS)) ?? {}
+    );
+  }
+
   /**
    * Change the master PIN or passphrase. The new key comes from the current
    * default KDF with a fresh salt, so this also upgrades a legacy vault.
@@ -815,7 +909,12 @@ export class SecureStorage {
       await persistPlaintext({
         passkeys: (await this.readEncrypted(STORAGE_KEYS.ENCRYPTED_PASSKEYS)) || [],
         totpEntries: (await this.readEncrypted(STORAGE_KEYS.ENCRYPTED_TOTP_ENTRIES)) || [],
+        folders: await this.readEncrypted<Record<string, unknown>>(STORAGE_KEYS.ENCRYPTED_FOLDERS),
         syncConfig: syncConfig ? cleanSyncConfig(syncConfig) : null,
+        syncJournal: await this.readSyncJournal(),
+        chainSeeds: await this.readEncrypted<Record<string, string>>(
+          STORAGE_KEYS.ENCRYPTED_CHAIN_SEEDS
+        ),
       });
       await this.lock();
       await chrome.storage.local.remove(VAULT_STORAGE_KEYS);

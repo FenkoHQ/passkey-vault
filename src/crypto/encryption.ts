@@ -1,8 +1,10 @@
 import { pbkdf2 } from '@noble/hashes/pbkdf2';
 import { sha256 } from '@noble/hashes/sha256';
+import { sha512 } from '@noble/hashes/sha512';
 import { gcm } from '@noble/ciphers/aes';
 import { randomBytes } from '@noble/hashes/utils';
 import { uint8ArrayToBase64 } from '../utils/base64';
+import { DEFAULT_BACKUP_KDF, type Pbkdf2BackupKdf } from '../porting/backup-format';
 
 /**
  * Encryption utilities for Fenko Vault
@@ -26,20 +28,29 @@ const ENCRYPTION_CONFIG = {
   keyLength: 32, // 256 bits
   ivLength: 12, // 96 bits for GCM
   saltLength: 32, // 256 bits
-  iterations: 100000, // PBKDF2 iterations
   tagLength: 16, // 128 bits authentication tag
 } as const;
 
 /**
- * Derives encryption key from password using PBKDF2
+ * Derives encryption key from password using PBKDF2. A backup records its
+ * KDF parameters; decryption derives with those, not with today's defaults.
  */
-export async function deriveKey(password: string, salt?: Uint8Array): Promise<EncryptionKey> {
+export async function deriveKey(
+  password: string,
+  salt?: Uint8Array,
+  kdf: Pbkdf2BackupKdf = DEFAULT_BACKUP_KDF
+): Promise<EncryptionKey> {
   const keySalt = salt || randomBytes(ENCRYPTION_CONFIG.saltLength);
 
-  const key = pbkdf2(sha256, new TextEncoder().encode(password), keySalt, {
-    c: ENCRYPTION_CONFIG.iterations,
-    dkLen: ENCRYPTION_CONFIG.keyLength,
-  });
+  const key = pbkdf2(
+    kdf.hash === 'SHA-512' ? sha512 : sha256,
+    new TextEncoder().encode(password),
+    keySalt,
+    {
+      c: kdf.iterations,
+      dkLen: ENCRYPTION_CONFIG.keyLength,
+    }
+  );
 
   return {
     key: new Uint8Array(key),

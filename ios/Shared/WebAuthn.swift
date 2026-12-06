@@ -8,12 +8,16 @@ enum WebAuthnError: Error {
     case missingRpId
     case badPublicKey
     case badPrivateKey
+    case unsupportedAlgorithm
 }
 
 enum WebAuthn {
     /// Fenko Vault AAGUID d2717a32-9851-48a8-9961-b264c97a411a — must stay
     /// byte-identical to the web (cbor.ts) and Android (WebAuthnNative.java)
     /// values. See docs/aaguid/README.md.
+    // COSE ES256 (RFC 9053).
+    private static let coseES256 = -7
+
     static let aaguid = Data([
         0xd2, 0x71, 0x7a, 0x32, 0x98, 0x51, 0x48, 0xa8,
         0x99, 0x61, 0xb2, 0x64, 0xc9, 0x7a, 0x41, 0x1a,
@@ -30,6 +34,28 @@ enum WebAuthn {
     }
 
     // MARK: Signing
+
+    /// Signs `authenticatorData || clientDataHash` with the passkey's own key
+    /// type, as WebAuthn carries it: ES256 as DER over PKCS#8; ML-DSA as the
+    /// FIPS 204 signature over the 32-byte seed the extension stores (see MlDsa).
+    static func assertionSignature(passkey: PasskeyRecord,
+                                   authenticatorData: Data,
+                                   clientDataHash: Data) throws -> Data {
+        guard let algorithm = passkey.coseAlgorithm else { throw WebAuthnError.unsupportedAlgorithm }
+        if algorithm == coseES256 {
+            return try assertionSignature(privateKeyPKCS8B64: passkey.privateKey,
+                                          authenticatorData: authenticatorData,
+                                          clientDataHash: clientDataHash)
+        }
+        guard MlDsa.isMlDsa(algorithm) else { throw WebAuthnError.unsupportedAlgorithm }
+        guard let seed = Base64Std.decode(passkey.privateKey) else { throw WebAuthnError.badPrivateKey }
+
+        var signed = Data()
+        signed.append(authenticatorData)
+        signed.append(clientDataHash)
+        let signature = try MlDsa.sign(algorithm: algorithm, seed: [UInt8](seed), message: [UInt8](signed))
+        return Data(signature)
+    }
 
     /// Signs `authenticatorData || clientDataHash` with ES256, returns DER signature.
     static func assertionSignature(privateKeyPKCS8B64: String,

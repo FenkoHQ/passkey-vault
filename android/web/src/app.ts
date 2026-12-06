@@ -6,27 +6,120 @@ import {
 } from '../../../src/sync/transport';
 import { cleanSyncConfig } from '../../../src/sync/config';
 import {
-  NOSTR_EVENT_KIND,
-  SYNC_BUNDLE_VERSION,
-  SYNC_KEY_PREFIX,
-  SYNC_EVENT_PREFIX,
   SYNC_SEND_INTERVAL_MS,
   SYNC_HEARTBEAT_MS,
   SYNC_RECONNECT_MS,
-  SYNC_LOOKBACK_SECONDS,
   MAX_SYNC_EVENTS,
 } from '../../../src/sync/protocol';
+import {
+  buildSyncMessage,
+  chainFilters,
+  deriveSyncKeys,
+  dispatchMessage,
+  openBundle,
+  openMessage,
+  readSyncEvent,
+  sealBundle,
+  sealMessage,
+  signSyncEvent,
+  verifySyncEvent,
+  wipeFramesV4,
+  type EncryptedPasskeyBundle,
+  type NostrEvent,
+  type SyncKeys,
+  type SyncMessage,
+  type SyncMessagePayload,
+} from '../../../src/sync/sync-core';
 import {
   restoreRecord,
   mergeRecords,
   mergeDeletions,
+  vaultDigest,
   SYNC_DELETIONS_KEY,
+  type RecordOrder,
   type SyncDeletion,
 } from '../../../src/sync/merge';
+import {
+  SyncAction,
+  SyncSessionV5,
+  isEventV5,
+  type SessionHostV5,
+  type VaultContentsV5,
+} from '../../../src/sync/sync-session';
+import {
+  BridgeEnd,
+  ChainOrigin,
+  SYNC_STATE_KEY,
+  bridgePasskeys,
+  canWriteOver,
+  createSyncState,
+  describeSync,
+  readSyncState,
+  syncStateKey,
+  type SyncStateV5,
+} from '../../../src/sync/sync-state';
+import {
+  ChainRole,
+  SHARES_STORAGE_KEY,
+  bindCollection,
+  chainSet,
+  collectionChains,
+  forgetChain,
+  readExtraChains,
+  readShares,
+  scopeIncoming,
+  scopeOutgoing,
+  type ChainSet,
+  type ExtraChain,
+  type ShareState,
+} from '../../../src/sync/chains';
+import { ChainMode, PeerSync } from '../../../src/sync/sync-v5';
+import {
+  AlertKind,
+  DIVERGENCE_ALERT_MS,
+  JournalKind,
+  RelayState,
+  SYNC_JOURNAL_KEY,
+  SyncMonitor,
+  WRITE_ALERT_MS,
+  journalExport,
+  snapshotCounts,
+  type JournalEntry,
+  type MonitorReport,
+  type SyncAlert,
+} from '../../../src/sync/sync-monitor';
 import { repairCredentialIds } from '../../../src/sync/credential-ids';
-import * as secp256k1 from '@noble/secp256k1';
-import { sha256 } from '@noble/hashes/sha256';
-import { bytesToHex, hexToBytes } from '@noble/hashes/utils';
+import {
+  buildBackup,
+  buildEnvelope,
+  checkBackupPassword,
+  MIN_BACKUP_PASSWORD_LENGTH,
+  readBackup,
+  readEnvelope,
+  UnsupportedBackupError,
+  type BackupApp,
+  type BackupVault,
+} from '../../../src/porting/backup-format';
+import { isSupportedAlgorithm, passkeyAlgorithm } from '../../../src/utils/algorithms';
+import {
+  createFolder,
+  deleteFolder,
+  fileRecord,
+  folderLookup,
+  folderScope,
+  folderTree,
+  mergeFolderState,
+  moveFolder,
+  readFolderState,
+  renameFolder,
+  restoreFolders,
+  FolderError,
+  FOLDERS_STORAGE_KEY,
+  MAX_FOLDER_DEPTH,
+  type FolderNode,
+  type FolderState,
+} from '../../../src/sync/folders';
+import { bytesToHex } from '@noble/hashes/utils';
 import {
   generateMnemonic,
   validateMnemonic,
@@ -41,14 +134,7 @@ import {
   parseOtpauth,
   timeRemaining,
 } from '../../../src/crypto/totp';
-import {
-  checkBackupPassword,
-  decryptBackup,
-  encryptBackup,
-  isEncryptedBackup,
-  MIN_BACKUP_PASSWORD_LENGTH,
-  UnsupportedBackupError,
-} from '../../../src/crypto/backup-crypto';
+import { decryptBackup, encryptBackup } from '../../../src/crypto/backup-crypto';
 
 declare const jsQR:
   | undefined
@@ -114,6 +200,7 @@ interface StoredPasskey {
   updatedAt?: number;
   counter: number;
   prfKey?: string;
+  algorithm?: number; // COSE id; absent means ES256
   syncSource?: string;
   syncTimestamp?: number;
 }
@@ -124,7 +211,12 @@ interface SyncConfig {
   deviceId: string | null;
   deviceName: string | null;
   seedHash: string | null;
+  /** Chains beside the default one (see sync/chains.ts). Absent before multi-chain sync. */
+  chains?: ExtraChainConfig[];
 }
+
+/** An extra chain; its seed sits beside it, as the default chain's does. */
+type ExtraChainConfig = ExtraChain & { seedHash: string };
 
 interface SyncDevice {
   id: string;
@@ -143,31 +235,6 @@ interface SyncChain {
   devices: SyncDevice[];
 }
 
-interface SyncMessage {
-  type: 'announce' | 'request' | 'response' | 'update' | 'device_info';
-  chainId: string;
-  deviceId: string;
-  deviceName?: string;
-  deviceType?: string;
-  timestamp: number;
-  sequence?: number;
-  payload: {
-    action?: string;
-    requestId?: string;
-    bundle?: EncryptedPasskeyBundle;
-  };
-}
-
-interface EncryptedPasskeyBundle {
-  version: string;
-  deviceId: string;
-  timestamp: number;
-  nonce: string;
-  ciphertext: string;
-  passkeyCount: number;
-  totpCount: number;
-}
-
 const PASSKEY_STORAGE_KEY = 'passkeys';
 const TOTP_STORAGE_KEY = 'totp_entries';
 const SYNC_CONFIG_KEY = 'sync_config';
@@ -177,8 +244,13 @@ const LEGACY_LOCK_KEY = 'android_vault_lock';
 const LOCKED_FLAG_KEY = 'android_vault_locked';
 const AUTOLOCK_KEY = 'android_auto_lock_minutes';
 const RECYCLE_BIN_KEY = 'recycle_bin';
+// Records unshared from every chain this device is on: removed here, not deleted.
+// Mirrored to the native store so it does not bring them back.
+const SYNC_DROPS_KEY = 'sync_drops';
 const RECYCLE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const FEEDBACK_URL = 'https://tally.so/r/zxAJYM';
+const BACKUP_TOO_NEW_MESSAGE =
+  'This backup was made by a newer version of Fenko Vault. Update this app, then import it again. Nothing was imported.';
 
 let lastActivityAt = Date.now();
 const DEFAULT_RELAYS = [
@@ -195,6 +267,8 @@ const state = {
   statusKind: 'status' as 'status' | 'bad' | 'warn',
   search: '',
   sync: null as AndroidSync | null,
+  // One sync per extra chain, by chain id; `sync` is the default chain.
+  extraSyncs: new Map<string, AndroidSync>(),
   scannerStop: null as (() => void) | null,
   expanded: new Set<string>(),
   // Backup form fields, kept in state so they survive re-renders (the status
@@ -203,6 +277,8 @@ const state = {
   exportPasswordConfirm: '',
   importJson: '',
   importPassword: '',
+  // Folder the vault list is narrowed to; '' shows everything.
+  folder: '',
 };
 
 const app = document.getElementById('app') as HTMLElement;
@@ -236,7 +312,11 @@ function mirrorVaultToAndroid(): void {
   bridge.saveVaultSnapshot(
     localStorage.getItem(PASSKEY_STORAGE_KEY) || '[]',
     localStorage.getItem(TOTP_STORAGE_KEY) || '[]',
-    JSON.stringify({ ...getSyncConfig(), deletions: loadJson(SYNC_DELETIONS_KEY, []) }),
+    JSON.stringify({
+      ...getSyncConfig(),
+      deletions: loadJson(SYNC_DELETIONS_KEY, []),
+      drops: loadJson(SYNC_DROPS_KEY, []),
+    }),
     localStorage.getItem(SYNC_DEVICES_KEY) || 'null',
     localStorage.getItem(CUSTOM_RELAYS_KEY) || '[]'
   );
@@ -266,16 +346,18 @@ function mergeNativeSnapshot(snapshotJson?: string): void {
       snapshot.syncConfig?.deletions || []
     );
     localStorage.setItem(SYNC_DELETIONS_KEY, JSON.stringify(deletions));
+    // Dropped records stay out, like deleted ones, until a chain shares them again.
+    const removed = mergeDeletions(deletions, loadJson<SyncDeletion[]>(SYNC_DROPS_KEY, []));
     if (Array.isArray(snapshot.passkeys)) {
       localStorage.setItem(
         PASSKEY_STORAGE_KEY,
-        JSON.stringify(mergeRecords(getPasskeys(), snapshot.passkeys, deletions, 'passkey'))
+        JSON.stringify(mergeRecords(getPasskeys(), snapshot.passkeys, removed, 'passkey'))
       );
     }
     if (Array.isArray(snapshot.totpEntries)) {
       localStorage.setItem(
         TOTP_STORAGE_KEY,
-        JSON.stringify(mergeRecords(getTotpEntries(), snapshot.totpEntries, deletions, 'totp'))
+        JSON.stringify(mergeRecords(getTotpEntries(), snapshot.totpEntries, removed, 'totp'))
       );
     }
     if (snapshot.syncConfig && !getSyncConfig().enabled) {
@@ -322,6 +404,28 @@ function getPasskeys(): StoredPasskey[] {
 
 function setPasskeys(passkeys: StoredPasskey[]): void {
   saveJson(PASSKEY_STORAGE_KEY, passkeys);
+}
+
+// Folders stay in the WebView: the native credential provider never reads them.
+function getFolderState(): FolderState {
+  return readFolderState(loadJson<unknown>(FOLDERS_STORAGE_KEY, null));
+}
+
+function setFolderState(folders: FolderState): void {
+  saveJson(FOLDERS_STORAGE_KEY, folders);
+}
+
+/** Apply one folder edit; a refused edit leaves the folders alone and says why. */
+function editFolders(edit: (folders: FolderState) => FolderState, done: string): boolean {
+  try {
+    setFolderState(edit(getFolderState()));
+  } catch (error) {
+    if (!(error instanceof FolderError)) throw error;
+    setStatus(error.message, 'bad');
+    return false;
+  }
+  setStatus(done);
+  return true;
 }
 
 function getSyncConfig(): SyncConfig {
@@ -525,7 +629,8 @@ async function requestDelete(kind: 'passkey' | 'totp', id: string): Promise<void
     saveJson(RECYCLE_BIN_KEY, bin);
     recordDeletion('passkey', passkey.id);
     setPasskeys(getPasskeys().filter((item) => item.id !== id && item.credentialId !== id));
-    void state.sync?.broadcastUpdate();
+    setFolderState(fileRecord(getFolderState(), 'passkey', passkey.id, null));
+    void broadcastAll();
     setStatus('Passkey moved to recycle bin.');
   } else {
     const totp = getTotpEntries().find((entry) => entry.id === id);
@@ -541,7 +646,8 @@ async function requestDelete(kind: 'passkey' | 'totp', id: string): Promise<void
     saveJson(RECYCLE_BIN_KEY, bin);
     recordDeletion('totp', totp.id);
     setTotpEntries(getTotpEntries().filter((entry) => entry.id !== id));
-    void state.sync?.broadcastUpdate();
+    setFolderState(fileRecord(getFolderState(), 'totp', totp.id, null));
+    void broadcastAll();
     setStatus('2FA code moved to recycle bin.');
   }
   render();
@@ -573,7 +679,7 @@ function restoreFromBin(index: number): void {
   }
   bin.splice(index, 1);
   saveJson(RECYCLE_BIN_KEY, bin);
-  void state.sync?.broadcastUpdate();
+  void broadcastAll();
   setStatus('Restored from recycle bin.');
 }
 
@@ -607,7 +713,7 @@ async function addTotpFromUri(uri: string): Promise<void> {
     createdAt: Date.now(),
   };
   setTotpEntries([...getTotpEntries(), entry]);
-  await state.sync?.broadcastUpdate();
+  await broadcastAll();
   setStatus('2FA code added.');
 }
 
@@ -667,7 +773,7 @@ async function addTotpManual(form: HTMLFormElement): Promise<void> {
     createdAt: Date.now(),
   };
   setTotpEntries([...getTotpEntries(), entry]);
-  await state.sync?.broadcastUpdate();
+  await broadcastAll();
   form.reset();
   state.tab = 'vault';
   setStatus('2FA code added.');
@@ -705,7 +811,7 @@ function issueHotpCode(id: string): string | null {
   entries[index] = { ...entry, counter: counter + 1, lastUsed: Date.now() };
   setTotpEntries(entries);
   issuedHotpCodes.set(id, code);
-  void state.sync?.broadcastUpdate();
+  void broadcastAll();
   return code;
 }
 
@@ -790,44 +896,35 @@ async function exportBackup(): Promise<void> {
   }
 }
 
-function exportVault(): void {
-  const payload = {
-    version: 'fenko-vault-android-0.1.0',
-    exportType: 'full',
-    exportedAt: Date.now(),
+// Provenance only: the reader never branches on it.
+function backupApp(): BackupApp {
+  return { platform: isIOSPlatform() ? 'ios' : 'android', version: __APP_VERSION__ };
+}
+
+function backupVault(): BackupVault {
+  return {
     passkeys: getPasskeys(),
     totpEntries: getTotpEntries(),
     deletions: loadJson<SyncDeletion[]>(SYNC_DELETIONS_KEY, []),
+    ...getFolderState(),
     syncConfig: getSyncConfig(),
     syncDevices: loadJson<SyncChain | null>(SYNC_DEVICES_KEY, null),
     customRelays: getRelays(),
   };
-  const json = JSON.stringify(payload, null, 2);
+}
+
+function exportVault(): void {
+  const json = JSON.stringify(buildBackup(backupVault(), backupApp()), null, 2);
   copyText(json);
   saveBackupFile(backupFileName('fenko-vault-backup'), json);
   setStatus('Backup copied and saving to file…');
 }
 
 async function exportEncryptedVault(password: string): Promise<void> {
-  const payload = {
-    version: 'fenko-vault-android-0.1.0',
-    exportType: 'full',
-    exportedAt: new Date().toISOString(),
-    passkeys: getPasskeys(),
-    totpEntries: getTotpEntries(),
-    deletions: loadJson<SyncDeletion[]>(SYNC_DELETIONS_KEY, []),
-    syncConfig: getSyncConfig(),
-    syncDevices: loadJson<SyncChain | null>(SYNC_DEVICES_KEY, null),
-    customRelays: getRelays(),
-  };
-  // The same format and KDF as the extension's backups (src/crypto/backup-format.ts).
-  const backup = {
-    encrypted: true,
-    version: '1.0',
-    exportedAt: new Date().toISOString(),
-    ...(await encryptBackup(JSON.stringify(payload), password)),
-  };
-  const json = JSON.stringify(backup, null, 2);
+  // The same format and KDF as the extension's backups (src/crypto/backup-crypto.ts).
+  const plaintext = JSON.stringify(buildBackup(backupVault(), backupApp()));
+  const sealed = await encryptBackup(plaintext, password);
+  const json = JSON.stringify(buildEnvelope(sealed, backupApp()), null, 2);
   copyText(json);
   saveBackupFile(backupFileName('fenko-vault-backup-encrypted'), json);
   setStatus('Encrypted backup copied and saving to file…');
@@ -839,53 +936,69 @@ async function importVault(raw: string): Promise<void> {
     setStatus('Paste a backup into the box first.', 'bad');
     return;
   }
-  let payload;
+  let payload: unknown;
   try {
     payload = JSON.parse(trimmed);
   } catch {
     setStatus("That doesn't look like backup JSON.", 'bad');
     return;
   }
-  if (isEncryptedBackup(payload)) {
-    const password = state.importPassword;
-    if (!password) {
-      setStatus('This backup is encrypted — enter its password above.', 'bad');
-      return;
+
+  // v1 and v2 read; a newer format is refused before anything is written.
+  let vault: BackupVault | null;
+  try {
+    const sealed = readEnvelope(payload);
+    if (sealed) {
+      const password = state.importPassword;
+      if (!password) {
+        setStatus('This backup is encrypted — enter its password above.', 'bad');
+        return;
+      }
+      try {
+        payload = JSON.parse(await decryptBackup(sealed, password));
+      } catch (error) {
+        if (error instanceof UnsupportedBackupError) {
+          throw error;
+        }
+        setStatus('Wrong password or corrupted backup.', 'bad');
+        return;
+      }
     }
-    try {
-      payload = JSON.parse(await decryptBackup(payload, password));
-    } catch (error) {
-      setStatus(
-        error instanceof UnsupportedBackupError
-          ? 'This backup was made by a newer version of Fenko Vault. Update the app to import it.'
-          : 'Wrong password or corrupted backup.',
-        'bad'
-      );
-      return;
-    }
+    vault = readBackup(payload);
+  } catch (error) {
+    if (!(error instanceof UnsupportedBackupError)) throw error;
+    setStatus(BACKUP_TOO_NEW_MESSAGE, 'bad');
+    return;
   }
-  const passkeys = (Array.isArray(payload.passkeys) ? payload.passkeys : []).map((entry) => ({
+  if (!vault) {
+    setStatus("That doesn't look like a Fenko Vault backup.", 'bad');
+    return;
+  }
+
+  // A key type this build cannot sign with is skipped, never coerced to ES256.
+  const supported = vault.passkeys.filter((entry) =>
+    isSupportedAlgorithm(passkeyAlgorithm(entry as StoredPasskey))
+  ) as StoredPasskey[];
+  const skipped = vault.passkeys.length - supported.length;
+
+  const passkeys = supported.map((entry) => ({
     ...entry,
     id: String(entry.id || entry.credentialId || ''),
     credentialId: String(entry.credentialId || entry.id || ''),
     rpId: String(entry.rpId || ''),
     counter: Number.isFinite(Number(entry.counter)) ? Math.max(0, Number(entry.counter)) : 0,
   }));
-  const totpEntries = (
-    Array.isArray(payload.totpEntries)
-      ? payload.totpEntries
-      : Array.isArray(payload.totp_entries)
-        ? payload.totp_entries
-        : []
-  ).map((entry) => {
+  const totpEntries = (vault.totpEntries as StoredTotpEntry[]).map((entry) => {
     // Normalise rather than reject. These fields are interpolated into the
     // vault markup, so they must not carry arbitrary strings — but a restore
     // that silently drops entries is data loss, and the accepted ranges have to
     // match what the app itself produces (6–10 digits, algorithm case as the
     // otpauth parser emits it), not a narrower guess.
-    const type = entry.type === 'hotp' ? 'hotp' : 'totp';
+    const type: StoredTotpEntry['type'] = entry.type === 'hotp' ? 'hotp' : 'totp';
     const algoRaw = String(entry.algorithm || 'SHA1').toUpperCase();
-    const algorithm = ['SHA1', 'SHA256', 'SHA512'].includes(algoRaw) ? algoRaw : 'SHA1';
+    const algorithm = (
+      ['SHA1', 'SHA256', 'SHA512'].includes(algoRaw) ? algoRaw : 'SHA1'
+    ) as TotpAlgorithm;
     const digitsRaw = Number(entry.digits);
     const digits = Number.isInteger(digitsRaw) && digitsRaw >= 6 && digitsRaw <= 10 ? digitsRaw : 6;
     const periodRaw = Number(entry.period);
@@ -897,37 +1010,199 @@ async function importVault(raw: string): Promise<void> {
   });
   saveJson(
     SYNC_DELETIONS_KEY,
-    mergeDeletions(loadJson(SYNC_DELETIONS_KEY, []), payload.deletions || [])
+    mergeDeletions(loadJson(SYNC_DELETIONS_KEY, []), (vault.deletions as SyncDeletion[]) || [])
   );
   const deletions = loadJson<SyncDeletion[]>(SYNC_DELETIONS_KEY, []);
+  const passkeyMap = new Map(getPasskeys().map((item) => [item.id, item]));
+  const totpMap = new Map(getTotpEntries().map((item) => [item.id, item]));
+  // An imported copy replaces the local one, so it is an edit made after it.
   for (const item of passkeys) {
-    Object.assign(item, restoreRecord(item, deletions, 'passkey'));
+    Object.assign(item, restoreRecord(item, deletions, 'passkey', passkeyMap.get(item.id)));
   }
   for (const item of totpEntries) {
-    Object.assign(item, restoreRecord(item, deletions, 'totp'));
+    Object.assign(item, restoreRecord(item, deletions, 'totp', totpMap.get(item.id)));
   }
-  const passkeyMap = new Map(getPasskeys().map((item) => [item.id, item]));
   for (const passkey of passkeys) passkeyMap.set(passkey.id || passkey.credentialId, passkey);
-  const totpMap = new Map(getTotpEntries().map((item) => [item.id, item]));
   for (const entry of totpEntries) totpMap.set(entry.id, entry);
   setPasskeys(Array.from(passkeyMap.values()));
   repairPasskeyIds();
   setTotpEntries(Array.from(totpMap.values()));
-  if (payload.syncConfig) setSyncConfig(payload.syncConfig);
-  if (payload.syncDevices) saveJson(SYNC_DEVICES_KEY, payload.syncDevices);
-  if (Array.isArray(payload.customRelays)) saveJson(CUSTOM_RELAYS_KEY, payload.customRelays);
+  // Every imported record was restored above, so it goes back to its folder.
+  // A v1 backup has no folders, so its records stay at the root.
+  const imported = new Set([
+    ...passkeys.map((entry) => `passkey:${entry.id}`),
+    ...totpEntries.map((entry) => `totp:${entry.id}`),
+  ]);
+  setFolderState(
+    restoreFolders(getFolderState(), readFolderState(vault), (kind, id) =>
+      imported.has(`${kind}:${id}`)
+    )
+  );
+  if (vault.syncConfig) setSyncConfig(vault.syncConfig as SyncConfig);
+  if (vault.syncDevices) saveJson(SYNC_DEVICES_KEY, vault.syncDevices);
+  if (Array.isArray(vault.customRelays)) saveJson(CUSTOM_RELAYS_KEY, vault.customRelays);
   // The vault is already saved and mirrored to native above. Sync is a
   // best-effort side effect — a relay or connection error must not make a
   // successful import report as a failure.
   try {
     await bootSync();
-    await state.sync?.broadcastUpdate();
+    await broadcastAll();
   } catch (error) {
     console.warn('Post-import sync failed (import still succeeded)', error);
   }
   state.importJson = '';
   state.importPassword = '';
-  setStatus(`Imported ${passkeys.length} passkeys and ${totpEntries.length} 2FA codes.`);
+  const summary = `Imported ${passkeys.length} passkeys and ${totpEntries.length} 2FA codes.`;
+  const note = skipped
+    ? ` Skipped ${skipped} passkey${skipped === 1 ? '' : 's'} with a key type this version cannot use.`
+    : '';
+  setStatus(summary + note, skipped ? 'warn' : 'status');
+}
+
+const NEWER_SYNC_STATE =
+  'Sync settings were saved by a newer version of Fenko Vault. Update this app to use sync v5.';
+
+// Sync v5 state stays in the WebView, like folders: the native side never reads it.
+function saveSyncState(syncState: SyncStateV5, key = SYNC_STATE_KEY): void {
+  if (!canWriteOver(loadJson<unknown>(key, null))) {
+    throw new Error(NEWER_SYNC_STATE);
+  }
+  localStorage.setItem(key, JSON.stringify(syncState));
+}
+
+/** The vault as a v5 snapshot carries it. */
+function vaultContents(): VaultContentsV5 {
+  return {
+    passkeys: getPasskeys(),
+    totpEntries: getTotpEntries(),
+    deletions: loadJson<SyncDeletion[]>(SYNC_DELETIONS_KEY, []),
+    folders: getFolderState(),
+  };
+}
+
+// ── Chains: the default one in sync_config, and extra ones beside it ──
+
+function extraChains(config = getSyncConfig()): ExtraChainConfig[] {
+  const seeds = new Map((config.chains || []).map((chain) => [chain.chainId, chain.seedHash]));
+  return readExtraChains(config.chains)
+    .filter((chain) => typeof seeds.get(chain.chainId) === 'string')
+    .map((chain) => ({ ...chain, seedHash: seeds.get(chain.chainId)! }));
+}
+
+/** The chains this device is on. A single-chain config reads as the default alone. */
+function currentChains(config = getSyncConfig()): ChainSet {
+  const defaultId = config.enabled && config.chainId ? config.chainId : null;
+  return chainSet(defaultId, extraChains(config));
+}
+
+function getShares(): ShareState {
+  return readShares(loadJson<unknown>(SHARES_STORAGE_KEY, null));
+}
+
+function setShares(shares: ShareState): void {
+  localStorage.setItem(SHARES_STORAGE_KEY, JSON.stringify(shares));
+}
+
+/** What `chainId` carries, and the share state that goes with it. */
+function scopeFor(chainId: string) {
+  return scopeOutgoing(vaultContents(), getShares(), currentChains(), chainId);
+}
+
+/** The v5 snapshot `chainId` carries; records the unshares it publishes. */
+function chainContents(chainId: string, chains: ChainSet): VaultContentsV5 {
+  const out = scopeOutgoing(vaultContents(), getShares(), chains, chainId);
+  setShares(out.shares);
+  return out.contents as VaultContentsV5;
+}
+
+/** Merge a snapshot from `chainId`, within what that chain may change here. */
+function mergeChain(
+  chainId: string,
+  chains: ChainSet,
+  remote: VaultContentsV5,
+  order?: RecordOrder
+): void {
+  const local = {
+    passkeys: getPasskeys(),
+    totpEntries: getTotpEntries(),
+    folders: getFolderState(),
+  };
+  const scoped = scopeIncoming(local, remote, getShares(), chains, chainId);
+  setShares(scoped.shares);
+
+  // Records shared again leave the drop list; records unshared everywhere join it.
+  const now = Date.now();
+  const accepted = new Set([
+    ...scoped.passkeys.map((record) => `passkey:${record.id}`),
+    ...scoped.totpEntries.map((record) => `totp:${record.id}`),
+  ]);
+  const drops = loadJson<SyncDeletion[]>(SYNC_DROPS_KEY, []).filter(
+    (drop) => !accepted.has(`${drop.kind}:${drop.id}`)
+  );
+  for (const item of scoped.drop) {
+    drops.push({ kind: item.kind, id: item.id, deletedAt: now });
+  }
+  localStorage.setItem(SYNC_DROPS_KEY, JSON.stringify(mergeDeletions([], drops)));
+
+  const deletions = mergeDeletions(
+    loadJson<SyncDeletion[]>(SYNC_DELETIONS_KEY, []),
+    scoped.deletions
+  );
+  localStorage.setItem(SYNC_DELETIONS_KEY, JSON.stringify(deletions));
+  const dropped = new Set(scoped.drop.map((item) => `${item.kind}:${item.id}`));
+  const keep = (kind: string) => (record: { id: string }) => !dropped.has(`${kind}:${record.id}`);
+  setTotpEntries(
+    mergeRecords(
+      getTotpEntries(),
+      scoped.totpEntries as StoredTotpEntry[],
+      deletions,
+      'totp',
+      order
+    ).filter(keep('totp'))
+  );
+  setPasskeys(
+    mergeRecords(
+      getPasskeys(),
+      scoped.passkeys as StoredPasskey[],
+      deletions,
+      'passkey',
+      order
+    ).filter(keep('passkey'))
+  );
+  if (scoped.folders.folders.length > 0 || scoped.folders.memberships.length > 0) {
+    setFolderState(mergeFolderState(getFolderState(), scoped.folders));
+  }
+}
+
+/** Every running sync, the default chain first. */
+function allSyncs(): AndroidSync[] {
+  return [state.sync, ...state.extraSyncs.values()].filter((sync): sync is AndroidSync => !!sync);
+}
+
+/** Publish a local change on every chain; each carries only its own scope. */
+async function broadcastAll(): Promise<void> {
+  await Promise.all(allSyncs().map((sync) => sync.broadcastUpdate()));
+}
+
+// Other devices this one has heard on v4, by v4 device id.
+function knownV4Devices(config: SyncConfig): string[] {
+  const chain = loadJson<SyncChain | null>(SYNC_DEVICES_KEY, null);
+  return (chain?.devices || [])
+    .filter((device) => device.id !== config.deviceId && !device.isThisDevice)
+    .map((device) => device.id);
+}
+
+/** Signed v5 frames waiting in the send queue beside v4 messages. */
+interface QueuedFrames {
+  type: string;
+  frames: NostrEvent[];
+  onAcked?: () => Promise<void>;
+}
+
+type Outgoing = SyncMessage | QueuedFrames;
+
+function isFrames(item: Outgoing): item is QueuedFrames {
+  return 'frames' in item;
 }
 
 class AndroidSync {
@@ -941,21 +1216,54 @@ class AndroidSync {
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private incoming = Promise.resolve();
-  private pending = new Map<string, SyncMessage>();
+  private pending = new Map<string, Outgoing>();
   private sendTimer: number | null = null;
   private sending = false;
-  private deliveries = new Map<
-    string,
-    { msg: SyncMessage; batch: Delivery<Awaited<ReturnType<AndroidSync['createEvent']>>> }
-  >();
+  private deliveries = new Map<string, { msg: Outgoing; batch: Delivery<NostrEvent> }>();
   private chunks = new ChunkCollector();
   private preparing = Promise.resolve();
   private lastSend = 0;
   private processed = new Set<string>();
+  // Sync v5; null when a newer build owns the stored state. v4 runs as the bridge.
+  private session: SyncSessionV5 | null = null;
+  private subId = '';
+  private v5SubId = '';
+  private v5Filters = '';
+  // Local relay health and sync journal; nothing in it leaves the device.
+  private monitor: SyncMonitor | null = null;
+  private relayUrl = '';
   public connected = false;
   public lastError = '';
 
-  constructor(private config: SyncConfig) {}
+  /** The default chain runs the v4 bridge and keeps the original storage keys; an extra chain does neither. */
+  constructor(
+    private config: SyncConfig,
+    private role = ChainRole.Default
+  ) {}
+
+  get chainId(): string | null {
+    return this.config.chainId;
+  }
+
+  private extraId(): string | undefined {
+    return this.role === ChainRole.Default ? undefined : this.config.chainId || undefined;
+  }
+
+  private journalKey(): string {
+    const extra = this.extraId();
+    return extra ? `${SYNC_JOURNAL_KEY}:${extra}` : SYNC_JOURNAL_KEY;
+  }
+
+  // The chains this device is on, with this one as the default when it is.
+  private chains(): ChainSet {
+    if (this.role !== ChainRole.Default) return currentChains();
+    return chainSet(this.config.chainId, extraChains());
+  }
+
+  // v4 devices heard on this chain; none on an extra chain, which never runs v4.
+  private v4Devices(): string[] {
+    return this.role === ChainRole.Default ? knownV4Devices(this.config) : [];
+  }
 
   async start(): Promise<void> {
     this.stopped = false;
@@ -966,8 +1274,181 @@ class AndroidSync {
       !this.config.seedHash
     )
       return;
-    await this.deriveKeys();
+    const journalKey = this.journalKey();
+    this.monitor = SyncMonitor.load(loadJson<unknown>(journalKey, null), this.config.chainId, {
+      save: (record) => saveJson(journalKey, record),
+    });
+    this.session = await this.openSession();
+    // A bridge that ended with its v4 snapshots still on relays needs the keys
+    // once more to replace them. Extra chains never run v4.
+    const session = this.session;
+    const v4 = !session || session.bridging || session.needsWipe;
+    if (this.role === ChainRole.Default && v4) await this.deriveKeys();
+    if (session && !session.bridging) await this.stopBridge();
     this.connect();
+  }
+
+  /**
+   * Open v5 for this chain. An app updated from an older build migrates
+   * here: its sync config stays as it is, device keys are generated once,
+   * and the v4 bridge starts on. A record saved by a newer build is left
+   * untouched, and this app keeps to v4 as older builds do.
+   */
+  private async openSession(): Promise<SyncSessionV5 | null> {
+    const chainId = this.config.chainId!;
+    const seedHash = this.config.seedHash!;
+    const key = syncStateKey(this.extraId());
+    const stored = readSyncState(loadJson<unknown>(key, null), chainId);
+    if (stored.kind === 'newer') {
+      this.lastError = NEWER_SYNC_STATE;
+      return null;
+    }
+    // A missing record on an extra chain starts without the v4 bridge.
+    const origin = this.role === ChainRole.Default ? ChainOrigin.Existing : ChainOrigin.Created;
+    const syncState =
+      stored.kind === 'ready' ? stored.state : await createSyncState(seedHash, chainId, origin);
+    const session = await SyncSessionV5.open(
+      this.host(),
+      seedHash,
+      syncState,
+      this.config.deviceName || undefined,
+      deviceTypeLabel()
+    );
+    await session.checkBridge(this.v4Devices());
+    return session;
+  }
+
+  private host(): SessionHostV5 {
+    const chainId = this.config.chainId!;
+    const key = syncStateKey(this.extraId());
+    return {
+      snapshot: async () => chainContents(chainId, this.chains()),
+      merge: async (remote, from, order) => this.mergeIn(remote, from, order),
+      save: async (syncState) => saveSyncState(syncState, key),
+      send: (key, frames, published) => {
+        const monitor = this.monitor;
+        const onAcked = published
+          ? async () => monitor?.published(snapshotCounts(published))
+          : undefined;
+        return this.queueFrames({ type: key, frames, onAcked });
+      },
+      bridgeEnded: () => this.stopBridge(),
+      log: () => {},
+      note: (note) => this.monitor?.note(note),
+    };
+  }
+
+  /**
+   * The v4 bridge ended: close the v4 subscription, drop queued v4 messages,
+   * replace this device's retained v4 snapshots, then drop the v4 keys.
+   */
+  private async stopBridge(): Promise<void> {
+    if (this.subId && this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(['CLOSE', this.subId]));
+    }
+    this.subId = '';
+    for (const [key, item] of [...this.pending]) {
+      if (!isFrames(item)) {
+        this.pending.delete(key);
+        this.deliveries.delete(key);
+      }
+    }
+    const keys =
+      this.nostrPrivateKey && this.nostrPublicKey && this.encryptionKey
+        ? {
+            nostrPrivateKey: this.nostrPrivateKey,
+            nostrPublicKey: this.nostrPublicKey,
+            encryptionKey: this.encryptionKey,
+          }
+        : null;
+    this.nostrPrivateKey = null;
+    this.nostrPublicKey = null;
+    this.encryptionKey = null;
+    if (!keys) return;
+    try {
+      await this.wipeV4(keys);
+    } catch (error) {
+      this.lastError = String(error);
+    } finally {
+      keys.nostrPrivateKey.fill(0);
+    }
+  }
+
+  // Retained v4 snapshots hold the vault under keys anyone with the seed derives.
+  private async wipeV4(keys: SyncKeys): Promise<void> {
+    const session = this.session;
+    if (!session?.needsWipe) return;
+    const frames = await wipeFramesV4(keys, this.config.chainId!, this.config.deviceId!, {
+      passkeys: getPasskeys(),
+      totpEntries: getTotpEntries(),
+      deletions: loadJson<SyncDeletion[]>(SYNC_DELETIONS_KEY, []),
+    });
+    await this.queueFrames({ type: 'v4-wipe', frames, onAcked: () => session.markWiped() });
+  }
+
+  // v4 runs once v5 has settled, which decides whether the bridge stays.
+  private v4Live(): boolean {
+    if (!this.encryptionKey) return false;
+    return !this.session || (this.session.settled && this.session.bridging);
+  }
+
+  // The app holds one relay at a time, so its end of stored events settles v5.
+  private async settleV5(): Promise<void> {
+    const session = this.session;
+    if (!session || session.settled) return;
+    await session.settle();
+    if (!this.v4Live()) return;
+    this.subscribe();
+    await this.announce();
+    await this.broadcastUpdate();
+    await this.requestV4();
+  }
+
+  private subscribeV5(): void {
+    if (!this.ws || !this.session) return;
+    const filters = this.session.filters();
+    this.v5Filters = JSON.stringify(filters);
+    this.v5SubId = this.v5SubId || `v5_${uuid().slice(0, 8)}`;
+    this.ws.send(JSON.stringify(['REQ', this.v5SubId, ...filters]));
+  }
+
+  // Heartbeat upkeep: bridge expiry, tag rotation, retained events, digest.
+  private async upkeepV5(): Promise<void> {
+    const session = this.session;
+    if (!session) return;
+    if (session.bridging) await session.checkBridge(this.v4Devices());
+    if (JSON.stringify(session.filters()) !== this.v5Filters) this.subscribeV5();
+    await session.tick();
+  }
+
+  private async queueFrames(item: QueuedFrames): Promise<void> {
+    // Serialized with v4 preparation so an older snapshot cannot land last.
+    const task = this.preparing.then(() => {
+      this.pending.set(item.type, item);
+      this.deliveries.delete(item.type);
+    });
+    this.preparing = task.catch(() => {});
+    await task;
+    await this.flushMessages();
+  }
+
+  /** The chain's v4 relay key while the bridge runs, for relay allowlists. */
+  v4RelayKey(): string | null {
+    return this.nostrPublicKey;
+  }
+
+  async act(action: SyncAction, deviceId = ''): Promise<void> {
+    if (!this.session) throw new Error('Sync is not running.');
+    await this.session.act(action, deviceId);
+  }
+
+  /** Relay health, peers, alerts and journal; null once stopped. */
+  report(): MonitorReport | null {
+    return this.monitor?.report() ?? null;
+  }
+
+  dismissAlerts(): void {
+    this.monitor?.dismiss();
   }
 
   stop(): void {
@@ -987,36 +1468,19 @@ class AndroidSync {
     this.pending.clear();
     this.deliveries.clear();
     this.chunks.clear();
+    this.session?.close();
+    this.session = null;
+    this.monitor = null;
     this.ws?.close();
     this.ws = null;
     this.connected = false;
   }
 
   private async deriveKeys(): Promise<void> {
-    const encoder = new TextEncoder();
-    const keyMaterial = await crypto.subtle.importKey(
-      'raw',
-      encoder.encode(this.config.seedHash || ''),
-      'PBKDF2',
-      false,
-      ['deriveKey', 'deriveBits']
-    );
-    const encryptionSalt = encoder.encode(`${SYNC_KEY_PREFIX}-${this.config.chainId}-enc`);
-    const nostrSalt = encoder.encode(`${SYNC_KEY_PREFIX}-${this.config.chainId}-nostr`);
-    this.encryptionKey = await crypto.subtle.deriveKey(
-      { name: 'PBKDF2', salt: encryptionSalt, iterations: 100000, hash: 'SHA-256' },
-      keyMaterial,
-      { name: 'AES-GCM', length: 256 },
-      false,
-      ['encrypt', 'decrypt']
-    );
-    const bits = await crypto.subtle.deriveBits(
-      { name: 'PBKDF2', salt: nostrSalt, iterations: 100000, hash: 'SHA-256' },
-      keyMaterial,
-      256
-    );
-    this.nostrPrivateKey = new Uint8Array(bits);
-    this.nostrPublicKey = bytesToHex(secp256k1.schnorr.getPublicKey(this.nostrPrivateKey));
+    const keys = await deriveSyncKeys(this.config.seedHash || '', this.config.chainId!);
+    this.encryptionKey = keys.encryptionKey;
+    this.nostrPrivateKey = keys.nostrPrivateKey;
+    this.nostrPublicKey = keys.nostrPublicKey;
   }
 
   private connect(): void {
@@ -1025,16 +1489,24 @@ class AndroidSync {
       return;
     }
     const relay = relays[this.relayIndex % relays.length];
+    this.relayUrl = relay;
     this.ws = new WebSocket(relay);
+    this.monitor?.relayState(relay, RelayState.Connecting);
     this.ws.onopen = () => {
       this.connected = true;
+      this.monitor?.relayState(relay, RelayState.Open);
       this.lastError = '';
-      this.subscribe();
-      void this.announce();
+      if (this.v4Live()) {
+        this.subscribe();
+        void this.announce();
+      }
+      this.subscribeV5();
+      void this.session?.start().catch((error) => (this.lastError = String(error)));
       void this.broadcastUpdate();
       void this.requestSync();
       if (!this.heartbeatTimer) {
         this.heartbeatTimer = window.setInterval(() => {
+          void this.upkeepV5().catch((error) => (this.lastError = String(error)));
           void this.broadcastUpdate();
           void this.requestSync();
         }, SYNC_HEARTBEAT_MS);
@@ -1054,6 +1526,7 @@ class AndroidSync {
     };
     this.ws.onclose = () => {
       this.connected = false;
+      this.monitor?.relayState(relay, RelayState.Closed);
       render();
       if (!this.stopped && getSyncConfig().enabled) {
         this.relayIndex = (this.relayIndex + 1) % getRelays().length;
@@ -1064,68 +1537,50 @@ class AndroidSync {
 
   private subscribe(): void {
     if (!this.ws || !this.config.chainId) return;
-    const subId = `android_${this.config.chainId.slice(0, 8)}_${Date.now()}`;
-    this.ws.send(
-      JSON.stringify([
-        'REQ',
-        subId,
-        {
-          kinds: [NOSTR_EVENT_KIND],
-          '#d': [`${SYNC_EVENT_PREFIX}-${this.config.chainId}`],
-          since: Math.floor(Date.now() / 1000) - SYNC_LOOKBACK_SECONDS,
-          limit: 50,
-        },
-        { kinds: [NOSTR_EVENT_KIND], authors: [this.nostrPublicKey], '#h': [this.config.chainId] },
-      ])
-    );
+    this.subId = `android_${this.config.chainId.slice(0, 8)}_${Date.now()}`;
+    const filters = chainFilters(this.config.chainId, this.nostrPublicKey!);
+    this.ws.send(JSON.stringify(['REQ', this.subId, ...filters]));
+  }
+
+  private message(type: SyncMessage['type'], payload: SyncMessagePayload): SyncMessage {
+    const sender = {
+      chainId: this.config.chainId!,
+      deviceId: this.config.deviceId!,
+      deviceName: this.config.deviceName || undefined,
+      deviceType: deviceTypeLabel(),
+    };
+    const msg = buildSyncMessage(sender, type, payload, ++this.sequence);
+    // Tells bridge peers this device runs v5, so their bridge can end.
+    return this.session ? { ...msg, v5: true } : msg;
   }
 
   async announce(): Promise<void> {
-    await this.broadcast({
-      type: 'announce',
-      chainId: this.config.chainId!,
-      deviceId: this.config.deviceId!,
-      deviceName: this.config.deviceName || undefined,
-      deviceType: deviceTypeLabel(),
-      timestamp: Date.now(),
-      sequence: ++this.sequence,
-      payload: { action: 'online' },
-    });
+    await this.broadcast(this.message('announce', { action: 'online' }));
   }
 
   async requestSync(): Promise<void> {
-    await this.broadcast({
-      type: 'request',
-      chainId: this.config.chainId!,
-      deviceId: this.config.deviceId!,
-      deviceName: this.config.deviceName || undefined,
-      deviceType: deviceTypeLabel(),
-      timestamp: Date.now(),
-      sequence: ++this.sequence,
-      payload: { action: 'sync', requestId: uuid() },
-    });
+    await this.session?.request().catch((error) => (this.lastError = String(error)));
+    await this.requestV4();
+  }
+
+  private async requestV4(): Promise<void> {
+    if (!this.v4Live()) return;
+    await this.broadcast(this.message('request', { action: 'sync', requestId: uuid() }));
   }
 
   async broadcastUpdate(): Promise<void> {
     if (!this.connected) return;
+    await this.session?.share().catch((error) => (this.lastError = String(error)));
+    if (!this.v4Live()) return;
     const bundle = await this.createBundle();
-    await this.broadcast({
-      type: 'update',
-      chainId: this.config.chainId!,
-      deviceId: this.config.deviceId!,
-      deviceName: this.config.deviceName || undefined,
-      deviceType: deviceTypeLabel(),
-      timestamp: Date.now(),
-      sequence: ++this.sequence,
-      payload: { bundle },
-    });
+    await this.broadcast(this.message('update', { bundle }));
   }
 
   private async broadcast(msg: SyncMessage): Promise<void> {
     // Serialize preparation so encryption cannot enqueue an older snapshot last.
     const task = this.preparing.then(async () => {
       const current = this.pending.get(msg.type);
-      if (current) {
+      if (current && !isFrames(current)) {
         if (
           !msg.payload.bundle &&
           !current.payload.bundle &&
@@ -1172,15 +1627,7 @@ class AndroidSync {
     try {
       let delivery = this.deliveries.get(msg.type);
       if (!delivery) {
-        const encrypted = await this.encryptMessage(msg);
-        const frames = [];
-        for (const [index, content] of splitMessage(encrypted).entries()) {
-          const event = await this.createEvent(content, msg.type, index);
-          if (new TextEncoder().encode(JSON.stringify(['EVENT', event])).length > MAX_EVENT_BYTES) {
-            throw new Error('Sync event exceeds relay message limit');
-          }
-          frames.push(event);
-        }
+        const frames = isFrames(msg) ? msg.frames : await this.v4Frames(msg);
         // A newer snapshot may have arrived during signing.
         if (this.pending.get(msg.type) !== msg) {
           return;
@@ -1192,6 +1639,7 @@ class AndroidSync {
       for (const event of delivery.batch.take()) {
         const frame = JSON.stringify(['EVENT', event]);
         this.ws!.send(frame);
+        this.monitor?.relaySent(this.relayUrl, event.id);
       }
     } catch (error) {
       this.lastError = String(error);
@@ -1225,6 +1673,19 @@ class AndroidSync {
     );
   }
 
+  private async v4Frames(msg: SyncMessage): Promise<NostrEvent[]> {
+    const encrypted = await this.encryptMessage(msg);
+    const frames = [];
+    for (const [index, content] of splitMessage(encrypted).entries()) {
+      const event = await this.createEvent(content, msg.type, index);
+      if (new TextEncoder().encode(JSON.stringify(['EVENT', event])).length > MAX_EVENT_BYTES) {
+        throw new Error('Sync event exceeds relay message limit');
+      }
+      frames.push(event);
+    }
+    return frames;
+  }
+
   retryPending(): void {
     this.lastError = '';
     for (const { batch } of this.deliveries.values()) {
@@ -1235,85 +1696,30 @@ class AndroidSync {
 
   private async createEvent(content: string, type?: SyncMessage['type'], part = 0) {
     if (!this.nostrPrivateKey || !this.nostrPublicKey) throw new Error('Sync keys are not ready');
-    const created_at = Math.floor(Date.now() / 1000);
-    const snapshot = type === 'update' || type === 'response';
-    const tags = snapshot
-      ? [
-          [
-            'd',
-            `${SYNC_EVENT_PREFIX}-${this.config.chainId}-${this.config.deviceId}-${type}-${part}`,
-          ],
-          ['h', this.config.chainId!],
-        ]
-      : [['d', `${SYNC_EVENT_PREFIX}-${this.config.chainId}`]];
-    const data = [0, this.nostrPublicKey, created_at, NOSTR_EVENT_KIND, tags, content];
-    const hash = sha256(new TextEncoder().encode(JSON.stringify(data)));
-    const sig = await secp256k1.schnorr.signAsync(hash, this.nostrPrivateKey);
-    return {
-      id: bytesToHex(hash),
-      pubkey: this.nostrPublicKey,
-      created_at,
-      kind: NOSTR_EVENT_KIND,
-      tags,
-      content,
-      sig: bytesToHex(sig),
-    };
+    const keys = { nostrPrivateKey: this.nostrPrivateKey, nostrPublicKey: this.nostrPublicKey };
+    return signSyncEvent(keys, this.config.chainId!, this.config.deviceId!, content, type, part);
   }
 
   private async encryptMessage(msg: SyncMessage): Promise<string> {
     if (!this.encryptionKey) throw new Error('Encryption key is not ready');
-    const nonce = crypto.getRandomValues(new Uint8Array(12));
-    const ciphertext = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: nonce },
-      this.encryptionKey,
-      new TextEncoder().encode(JSON.stringify(msg))
-    );
-    return JSON.stringify({ n: bytesToBase64(nonce), c: arrayBufferToBase64(ciphertext) });
+    return sealMessage(this.encryptionKey, msg);
   }
 
   private async decryptMessage(encrypted: string): Promise<SyncMessage | null> {
     if (!this.encryptionKey) return null;
-    try {
-      const payload = JSON.parse(encrypted);
-      const decrypted = await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv: base64ToBytes(payload.n) },
-        this.encryptionKey,
-        base64ToBytes(payload.c)
-      );
-      return JSON.parse(new TextDecoder().decode(decrypted));
-    } catch {
-      return null;
-    }
+    return openMessage(this.encryptionKey, encrypted);
   }
 
   private async createBundle(): Promise<EncryptedPasskeyBundle> {
     if (!this.encryptionKey) throw new Error('Encryption key is not ready');
-    const passkeys = getPasskeys();
-    const totpEntries = getTotpEntries();
-    const payload = {
-      passkeys,
-      deletions: loadJson<SyncDeletion[]>(SYNC_DELETIONS_KEY, []),
-      passkeyIds: passkeys.map((item) => item.id),
-      totpEntries,
-      totpIds: totpEntries.map((item) => item.id),
-      timestamp: Date.now(),
-      deviceId: this.config.deviceId,
-    };
-    const nonce = crypto.getRandomValues(new Uint8Array(12));
-    const ciphertext = await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv: nonce },
-      this.encryptionKey,
-      new TextEncoder().encode(JSON.stringify(payload))
-    );
-    return {
-      version: SYNC_BUNDLE_VERSION,
-      deviceId: this.config.deviceId!,
-      timestamp: Date.now(),
-      nonce: bytesToBase64(nonce),
-      ciphertext: arrayBufferToBase64(ciphertext),
-      passkeyCount: passkeys.length,
-      totpCount: totpEntries.length,
-    };
+    // The bridge carries what the default chain carries, never a key type
+    // older builds cannot use.
+    const contents = chainContents(this.config.chainId!, this.chains());
+    return sealBundle(this.encryptionKey, this.config.deviceId!, {
+      passkeys: bridgePasskeys(contents.passkeys as StoredPasskey[]),
+      totpEntries: contents.totpEntries as StoredTotpEntry[],
+      deletions: contents.deletions,
+    });
   }
 
   private async decryptBundle(bundle: EncryptedPasskeyBundle): Promise<{
@@ -1322,28 +1728,13 @@ class AndroidSync {
     deletions: SyncDeletion[];
   }> {
     if (!this.encryptionKey) throw new Error('Encryption key is not ready');
-    if (bundle.version !== SYNC_BUNDLE_VERSION) {
-      throw new Error('Unsupported sync bundle version');
-    }
-    const decrypted = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: base64ToBytes(bundle.nonce) },
-      this.encryptionKey,
-      base64ToBytes(bundle.ciphertext)
-    );
-    const payload = JSON.parse(new TextDecoder().decode(decrypted));
-    if (Array.isArray(payload)) {
-      throw new Error('Invalid v4 bundle');
-    }
-    return {
-      passkeys: payload.passkeys || [],
-      totpEntries: payload.totpEntries || [],
-      deletions: payload.deletions || [],
-    };
+    return openBundle<StoredPasskey, StoredTotpEntry>(this.encryptionKey, bundle);
   }
 
   private async handleRelayMessage(raw: string): Promise<void> {
     const parsed = JSON.parse(raw);
     if (parsed[0] === 'OK') {
+      this.monitor?.relayAck(this.relayUrl, String(parsed[1]), parsed[2] === true, parsed[3]);
       if (parsed[2] !== true) {
         this.lastError = String(parsed[3] || 'Relay rejected update');
         return;
@@ -1358,6 +1749,7 @@ class AndroidSync {
           if (![...this.deliveries.values()].some(({ batch }) => batch.exhausted)) {
             this.lastError = '';
           }
+          if (isFrames(delivery.msg)) await delivery.msg.onAcked?.();
         }
       }
       return;
@@ -1365,64 +1757,49 @@ class AndroidSync {
     if (parsed[0] === 'EOSE' && String(parsed[1]).startsWith('parts_')) {
       this.ws?.send(JSON.stringify(['CLOSE', parsed[1]]));
     }
+    if (parsed[0] === 'EOSE' && this.v5SubId && parsed[1] === this.v5SubId) {
+      await this.settleV5();
+      render();
+    }
     if (parsed[0] !== 'EVENT' || !parsed[2]) return;
-    const event = parsed[2];
-    if (!event.id || this.processed.has(event.id)) return;
-    if (event.kind !== NOSTR_EVENT_KIND || event.pubkey !== this.nostrPublicKey) {
+    const event: NostrEvent = parsed[2];
+    if (this.session && isEventV5(event)) {
+      for (const request of await this.session.receive(event)) {
+        this.ws?.send(request);
+      }
+      render();
       return;
     }
-    const expected = bytesToHex(
-      sha256(
-        new TextEncoder().encode(
-          JSON.stringify([
-            0,
-            event.pubkey,
-            event.created_at,
-            event.kind,
-            event.tags || [],
-            event.content || '',
-          ])
-        )
-      )
-    );
-    if (expected !== event.id) return;
-    const ok = await secp256k1.schnorr.verifyAsync(
-      hexToBytes(event.sig),
-      hexToBytes(event.id),
-      hexToBytes(event.pubkey)
-    );
-    if (!ok) return;
-    const content = this.chunks.accept(event.content);
-    if (content === null) {
-      const address = event.tags.find((tag: string[]) => tag[0] === 'd')?.[1] || '';
-      for (const request of this.chunks.missing(event.content, address, event.pubkey)) {
+    if (!this.v4Live()) return; // The v4 bridge is off, or waits for v5 to settle
+    if (!event.id || this.processed.has(event.id)) return;
+    if (!(await verifySyncEvent(event, this.nostrPublicKey!))) return;
+    const read = await readSyncEvent(event, this.encryptionKey!, this.chunks, {
+      chainId: this.config.chainId!,
+      deviceId: this.config.deviceId!,
+    });
+    if (read.kind === 'partial') {
+      for (const request of read.requests) {
         this.ws?.send(request);
       }
       return;
     }
-    const msg = await this.decryptMessage(content);
-    if (!msg || msg.chainId !== this.config.chainId || msg.deviceId === this.config.deviceId)
-      return;
-    this.mergeDevice(msg);
-    if (msg.type === 'request' && msg.payload.action === 'sync') {
-      await this.broadcast({
-        type: 'response',
-        chainId: this.config.chainId!,
-        deviceId: this.config.deviceId!,
-        deviceName: this.config.deviceName || undefined,
-        deviceType: deviceTypeLabel(),
-        timestamp: Date.now(),
-        sequence: ++this.sequence,
-        payload: {
-          requestId: msg.payload.requestId,
-          bundle: await this.createBundle(),
-        },
-      });
-    }
-    if ((msg.type === 'response' || msg.type === 'update') && msg.payload.bundle) {
-      const bundle = await this.decryptBundle(msg.payload.bundle);
-      this.mergeVault(bundle.passkeys, bundle.totpEntries, msg.deviceId, bundle.deletions);
-    }
+    if (read.kind !== 'message') return;
+
+    // Mobile answers requests and merges snapshots; presence needs no reply.
+    await dispatchMessage(read.msg, {
+      device: (msg) => this.mergeDevice(msg),
+      request: async (msg) =>
+        this.broadcast(
+          this.message('response', {
+            requestId: msg.payload.requestId,
+            bundle: await this.createBundle(),
+          })
+        ),
+      bundle: async (msg, sealed) => {
+        const bundle = await this.decryptBundle(sealed);
+        this.mergeVault(bundle.passkeys, bundle.totpEntries, msg.deviceId, bundle.deletions);
+      },
+    });
     this.processed.add(event.id);
     if (this.processed.size > MAX_SYNC_EVENTS) {
       this.processed.delete(this.processed.values().next().value!);
@@ -1430,7 +1807,7 @@ class AndroidSync {
     render();
   }
 
-  private mergeDevice(msg: SyncMessage): void {
+  private async mergeDevice(msg: SyncMessage): Promise<void> {
     const chain = loadJson<SyncChain | null>(SYNC_DEVICES_KEY, null);
     if (!chain) return;
     const devices = [...chain.devices];
@@ -1447,6 +1824,9 @@ class AndroidSync {
     if (index >= 0) devices[index] = { ...devices[index], ...next };
     else devices.push(next);
     saveJson(SYNC_DEVICES_KEY, { ...chain, devices });
+    if (this.session && msg.deviceId !== this.config.deviceId) {
+      await this.session.noteV4Device(msg.deviceId, msg.v5 === true, this.v4Devices());
+    }
   }
 
   private mergeVault(
@@ -1455,22 +1835,34 @@ class AndroidSync {
     sourceDeviceId: string,
     remoteDeletions: SyncDeletion[] = []
   ): void {
+    const remote = {
+      passkeys,
+      totpEntries,
+      deletions: remoteDeletions,
+      folders: { folders: [], memberships: [] },
+    };
+    this.mergeIn(remote, sourceDeviceId);
+  }
+
+  // Everything this chain sends goes through its scope; bridged collections then move on.
+  private mergeIn(remote: VaultContentsV5, sourceDeviceId: string, order?: RecordOrder): void {
     void sourceDeviceId;
-    const deletions = mergeDeletions(
-      loadJson<SyncDeletion[]>(SYNC_DELETIONS_KEY, []),
-      remoteDeletions
-    );
-    saveJson(SYNC_DELETIONS_KEY, deletions);
-    setPasskeys(mergeRecords(getPasskeys(), passkeys, deletions, 'passkey'));
-    setTotpEntries(mergeRecords(getTotpEntries(), totpEntries, deletions, 'totp'));
+    mergeChain(this.config.chainId!, this.chains(), remote, order);
     // A peer on an older build can still send Bitwarden-encoded IDs.
-    if (repairPasskeyIds()) void this.broadcastUpdate();
+    const repaired = repairPasskeyIds();
+    for (const sync of allSyncs()) {
+      if (sync !== this || repaired) void sync.broadcastUpdate();
+    }
   }
 }
 
-// The 12-word phrase from the most recent chain creation, held in memory only so
-// it can be shown once for the user to save. Never persisted.
+// The phrase from the most recent chain creation, held in memory only so it
+// can be shown once for the user to save. Never persisted.
 let pendingMnemonic: string | null = null;
+
+// New chains get 24 words; 12 stays selectable. Joining accepts either.
+const DEFAULT_WORD_COUNT = 24;
+const WORD_COUNTS = [24, 12];
 
 function isIOSPlatform(): boolean {
   const ua = navigator.userAgent || '';
@@ -1495,7 +1887,10 @@ async function createSyncChain(form: HTMLFormElement): Promise<void> {
   }
   const data = new FormData(form);
   const deviceName = String(data.get('deviceName') || defaultDeviceName()).trim();
-  const mnemonic = await generateMnemonic(12);
+  const requested = Number(data.get('wordCount'));
+  const mnemonic = await generateMnemonic(
+    WORD_COUNTS.includes(requested) ? requested : DEFAULT_WORD_COUNT
+  );
   await configureSync(deviceName, mnemonic, true);
   pendingMnemonic = mnemonic;
   copyText(mnemonic);
@@ -1558,23 +1953,130 @@ async function configureSync(
   };
   setSyncConfig(config);
   saveJson(SYNC_DEVICES_KEY, chain);
+  // A chain made here speaks v5 only. A joined one may predate v5: its
+  // bridge stays pending until v5 settles and shows whether a peer needs it.
+  localStorage.removeItem(SYNC_STATE_KEY);
+  const origin = created ? ChainOrigin.Created : ChainOrigin.Joined;
+  saveSyncState(await createSyncState(seedHash, chainId, origin));
   await bootSync();
-  if (created) await state.sync?.broadcastUpdate();
+  if (created) await broadcastAll();
 }
 
 async function bootSync(): Promise<void> {
   state.sync?.stop();
   state.sync = null;
+  state.extraSyncs.forEach((sync) => sync.stop());
+  state.extraSyncs.clear();
   const config = getSyncConfig();
   if (config.enabled) {
     state.sync = new AndroidSync(config);
     await state.sync.start();
   }
+  for (const extra of extraChains(config)) {
+    const sync = new AndroidSync(
+      { enabled: true, ...extra, chainId: extra.chainId, deviceName: extra.deviceName },
+      ChainRole.Extra
+    );
+    state.extraSyncs.set(extra.chainId, sync);
+    await sync.start();
+  }
+}
+
+/**
+ * Create or join a chain beside the default one. It carries nothing until a
+ * collection is bound to it, and never runs the v4 bridge.
+ */
+async function addExtraChain(form: HTMLFormElement, origin: ChainOrigin): Promise<void> {
+  const config = getSyncConfig();
+  if (!config.enabled || !config.chainId) {
+    setStatus('Set up sync first.', 'bad');
+    return;
+  }
+  const data = new FormData(form);
+  const label = String(data.get('label') || '')
+    .trim()
+    .slice(0, 64);
+  let mnemonic = String(data.get('mnemonic') || '')
+    .trim()
+    .toLowerCase();
+  if (origin === ChainOrigin.Created) {
+    mnemonic = await generateMnemonic(DEFAULT_WORD_COUNT);
+  } else if (!validateMnemonic(mnemonic)) {
+    setStatus('Recovery phrase is invalid.', 'bad');
+    return;
+  }
+  const seedHash = await sha256Hex(mnemonicToBytes(mnemonic));
+  const chainId = seedHash.slice(0, 32);
+  if (currentChains(config).ids.includes(chainId)) {
+    setStatus('This device is already on that chain.', 'bad');
+    return;
+  }
+  const extra: ExtraChainConfig = {
+    chainId,
+    deviceId: uuid(),
+    deviceName: config.deviceName || defaultDeviceName(),
+    label,
+    createdAt: Date.now(),
+    seedHash,
+  };
+  // No v4 bridge on an extra chain, whether created or joined.
+  saveSyncState(
+    await createSyncState(seedHash, chainId, ChainOrigin.Created),
+    syncStateKey(chainId)
+  );
+  setSyncConfig({ ...config, chains: [...(config.chains || []), extra] });
+  await bootSync();
+  if (origin === ChainOrigin.Created) {
+    pendingMnemonic = mnemonic;
+    copyText(mnemonic);
+    setStatus('Chain created. Save its recovery phrase below.');
+  } else {
+    setStatus('Joined chain.');
+  }
+  render();
+}
+
+/** Leave an extra chain. What it brought stays; its collections stay off every chain. */
+async function leaveExtraChain(chainId: string): Promise<void> {
+  const config = getSyncConfig();
+  const message =
+    'This device stops syncing with this chain. Passkeys it already received stay here, and devices on that chain keep their copies.';
+  if (!(await confirmDialog('Leave this chain?', message))) return;
+  state.extraSyncs.get(chainId)?.stop();
+  state.extraSyncs.delete(chainId);
+  setSyncConfig({
+    ...config,
+    chains: (config.chains || []).filter((chain) => chain.chainId !== chainId),
+  });
+  setShares(forgetChain(getShares(), chainId));
+  localStorage.removeItem(syncStateKey(chainId));
+  localStorage.removeItem(`${SYNC_JOURNAL_KEY}:${chainId}`);
+  setStatus('Left the chain.');
+  render();
+}
+
+async function bindChain(folderId: string, chainId: string, bound: boolean, name: string) {
+  if (!bound) {
+    const message = `Devices on ${name} remove these entries unless another chain they are on carries them. A device that already received a passkey keeps a working copy until that passkey is re-registered at its site.`;
+    if (!(await confirmDialog('Take this collection off the chain?', message))) {
+      render();
+      return;
+    }
+  }
+  setShares(bindCollection(getShares(), folderId, chainId, bound, currentChains()));
+  void broadcastAll();
+  setStatus(bound ? 'Collection added to the chain.' : 'Collection taken off the chain.');
 }
 
 function leaveSync(): void {
+  if (extraChains().length > 0) {
+    setStatus('Leave the other sync chains first.', 'bad');
+    return;
+  }
   state.sync?.stop();
   state.sync = null;
+  // On no chain now: bindings name chains this device left.
+  localStorage.removeItem(SHARES_STORAGE_KEY);
   setSyncConfig({
     enabled: false,
     chainId: null,
@@ -1583,6 +2085,8 @@ function leaveSync(): void {
     seedHash: null,
   });
   localStorage.removeItem(SYNC_DEVICES_KEY);
+  localStorage.removeItem(SYNC_STATE_KEY);
+  localStorage.removeItem(SYNC_JOURNAL_KEY);
   pendingMnemonic = null;
   setStatus('Sync disabled.');
   render();
@@ -1742,9 +2246,64 @@ function matchesSearch(parts: Array<string | null | undefined>): boolean {
   return parts.filter(Boolean).join(' ').toLowerCase().includes(query);
 }
 
+// Indents a folder option by depth, since <option> ignores CSS padding.
+const FOLDER_INDENT = '\u00a0\u00a0\u00a0';
+
+function folderOptions(nodes: FolderNode[], rootLabel: string, selected: string): string {
+  return [
+    `<option value="">${escapeHtml(rootLabel)}</option>`,
+    ...nodes.map(
+      (node) =>
+        `<option value="${escapeHtml(node.id)}" ${node.id === selected ? 'selected' : ''}>` +
+        `${FOLDER_INDENT.repeat(node.depth - 1)}${escapeHtml(node.name)}</option>`
+    ),
+  ].join('');
+}
+
+/** Whether a record sits in the chosen folder or below it; everything when none is chosen. */
+function folderFilter(folders: FolderState): (kind: 'passkey' | 'totp', id: string) => boolean {
+  if (!folderTree(folders.folders).some((node) => node.id === state.folder)) {
+    state.folder = '';
+    return () => true;
+  }
+  const scope = folderScope(folders.folders, state.folder);
+  const folderOf = folderLookup(folders);
+  return (kind, id) => scope.has(folderOf(kind, id));
+}
+
+/** The folder picker in an expanded vault item; empty until there are folders. */
+let folderView: {
+  raw: string | null;
+  tree: FolderNode[];
+  folderOf: ReturnType<typeof folderLookup>;
+} | null = null;
+
+// Every vault item asks; resolve the tree once per change, not once per item.
+function currentFolderView(): NonNullable<typeof folderView> {
+  const raw = localStorage.getItem(FOLDERS_STORAGE_KEY);
+  if (folderView?.raw !== raw) {
+    const folders = getFolderState();
+    folderView = { raw, tree: folderTree(folders.folders), folderOf: folderLookup(folders) };
+  }
+  return folderView;
+}
+
+function folderPicker(kind: 'passkey' | 'totp', id: string): string {
+  const { tree, folderOf } = currentFolderView();
+  if (!tree.length) return '';
+  const current = folderOf(kind, id) ?? '';
+  return `<select data-file-kind="${kind}" data-file-id="${escapeHtml(id)}" aria-label="Folder">
+    ${folderOptions(tree, 'No folder', current)}
+  </select>`;
+}
+
 function renderVault(): string {
   const searching = Boolean(state.search.trim());
+  const folders = getFolderState();
+  const tree = folderTree(folders.folders);
+  const inFolder = folderFilter(folders);
   const totp = getTotpEntries()
+    .filter((entry) => inFolder('totp', entry.id))
     .filter((entry) => matchesSearch([entry.issuer, entry.account]))
     .sort((a, b) =>
       (a.issuer || a.account || '')
@@ -1752,11 +2311,20 @@ function renderVault(): string {
         .localeCompare((b.issuer || b.account || '').toLowerCase())
     );
   const passkeys = getPasskeys()
+    .filter((passkey) => inFolder('passkey', passkey.id))
     .filter((passkey) =>
       matchesSearch([passkey.rpId, passkey.user?.name, passkey.user?.displayName])
     )
     .sort((a, b) => a.rpId.toLowerCase().localeCompare(b.rpId.toLowerCase()));
+  const filtering = searching || Boolean(state.folder);
   return `
+    ${
+      tree.length
+        ? `<select id="folder-filter" class="folder-filter" aria-label="Show one folder">
+      ${folderOptions(tree, 'All folders', state.folder)}
+    </select>`
+        : ''
+    }
     <section class="grid">
       <div>
         <h2>2FA codes</h2>
@@ -1764,7 +2332,7 @@ function renderVault(): string {
           ${
             totp.length
               ? totp.map(renderTotpItem).join('')
-              : `<div class="panel muted">${searching ? 'No matching 2FA codes.' : 'No 2FA codes yet.'}</div>`
+              : `<div class="panel muted">${filtering ? 'No matching 2FA codes.' : 'No 2FA codes yet.'}</div>`
           }
         </div>
       </div>
@@ -1774,7 +2342,7 @@ function renderVault(): string {
           ${
             passkeys.length
               ? passkeys.map(renderPasskeyItem).join('')
-              : `<div class="panel muted">${searching ? 'No matching passkeys.' : 'No passkeys yet.'}</div>`
+              : `<div class="panel muted">${filtering ? 'No matching passkeys.' : 'No passkeys yet.'}</div>`
           }
         </div>
       </div>
@@ -1803,6 +2371,7 @@ function renderTotpItem(entry: StoredTotpEntry): string {
         <p class="muted">${entry.type.toUpperCase()} &middot; ${entry.algorithm} &middot; ${entry.digits} digits &middot; ${entry.period}s period &middot; ${remaining}s left</p>
         <p class="muted">Added ${new Date(entry.createdAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}</p>
         <button data-copy="${escapeHtml(code)}">Copy code</button>
+        ${folderPicker('totp', entry.id)}
       </div>`
           : ''
       }
@@ -1834,6 +2403,7 @@ function renderHotpItem(entry: StoredTotpEntry): string {
         <p class="muted">Added ${new Date(entry.createdAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}</p>
         ${code ? `<button data-copy="${escapeHtml(code)}">Copy code</button>` : ''}
         <button data-hotp-next="${id}">Next code</button>
+        ${folderPicker('totp', entry.id)}
       </div>`
           : ''
       }
@@ -1852,8 +2422,11 @@ function renderPasskeyItem(passkey: StoredPasskey): string {
     : null;
   const count = Number.isFinite(Number(passkey.counter)) ? Math.max(0, Number(passkey.counter)) : 0;
   const uses = count === 0 ? 'not used yet' : count === 1 ? 'used once' : `used ${count} times`;
+  // Only a vault with folders has anything to expand a passkey for.
+  const picker = folderPicker('passkey', passkey.id);
+  const id = escapeHtml(passkey.id);
   return `
-    <article class="item passkey-card" data-item-kind="passkey" data-item-id="${escapeHtml(passkey.id)}">
+    <article class="item passkey-card" data-item-kind="passkey" data-item-id="${id}" ${picker ? `data-expand="${id}"` : ''}>
       <div class="item-head">
         <div class="passkey-glyph" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1868,6 +2441,7 @@ function renderPasskeyItem(passkey: StoredPasskey): string {
         </div>
       </div>
       <p class="muted passkey-meta">${created ? `Created ${escapeHtml(created)} &middot; ` : ''}${uses}</p>
+      ${picker && state.expanded.has(passkey.id) ? `<div class="totp-details">${picker}</div>` : ''}
     </article>
   `;
 }
@@ -1922,6 +2496,7 @@ function renderSync(): string {
   const relays = getRelays();
   return `
     <section class="grid">
+      ${renderSyncAlerts(config)}
       <div class="panel stack">
         <h2>Current sync</h2>
         <p class="muted">${config.enabled ? 'Enabled' : 'Off'} ${connected ? 'and connected' : ''}</p>
@@ -1947,12 +2522,15 @@ function renderSync(): string {
           }
         </div>
       </div>
+      ${renderSyncV5(config)}
+      ${renderChains(config)}
+      ${renderSyncHealth(config)}
       ${
         pendingMnemonic
           ? `
       <div class="panel stack" id="recovery-phrase-panel">
         <h2>Save your recovery phrase</h2>
-        <p class="muted">Write these 12 words down and keep them somewhere safe. You'll enter them on your other devices to join this chain. Anyone with them can access your vault, and they won't be shown again.</p>
+        <p class="muted">Write these ${pendingMnemonic.split(/\s+/).length} words down and keep them somewhere safe. You'll enter them on your other devices to join this chain. Anyone with them can access your vault, and they won't be shown again.</p>
         <div class="small-code mnemonic-display">${escapeHtml(pendingMnemonic)}</div>
         <div class="row">
           <button id="copy-phrase" class="primary" type="button">Copy phrase</button>
@@ -1972,12 +2550,15 @@ function renderSync(): string {
       <form id="create-sync-form" class="panel stack">
         <h2>Create chain</h2>
         <input name="deviceName" value="${escapeHtml(defaultDeviceName())}" />
+        <select name="wordCount" aria-label="Recovery phrase length">
+          ${WORD_COUNTS.map((count) => `<option value="${count}" ${count === DEFAULT_WORD_COUNT ? 'selected' : ''}>${count}-word recovery phrase</option>`).join('')}
+        </select>
         <button class="primary" type="submit">Create chain</button>
       </form>
       <form id="join-sync-form" class="panel stack">
         <h2>Join chain</h2>
         <input name="deviceName" value="${escapeHtml(defaultDeviceName())}" />
-        <textarea name="mnemonic" placeholder="12-word recovery phrase"></textarea>
+        <textarea name="mnemonic" placeholder="12- or 24-word recovery phrase"></textarea>
         <button class="primary" type="submit">Join</button>
       </form>`
       }
@@ -1988,6 +2569,313 @@ function renderSync(): string {
       </div>
     </section>
   `;
+}
+
+const BRIDGE_REASONS: Record<BridgeEnd, string> = {
+  [BridgeEnd.Upgraded]: 'every device has updated',
+  [BridgeEnd.Expired]: 'its 90 days are over',
+  [BridgeEnd.User]: 'you turned it off',
+  [BridgeEnd.Approval]: 'device approval is on',
+  [BridgeEnd.NewChain]: 'this chain was created on this version',
+};
+
+const APPROVAL_WARNING =
+  'Once device approval is on, your recovery phrase alone no longer adds a device or recovers synced data: a new device must be approved from one already approved. If you lose every approved device, only a backup brings your vault back. It cannot be turned off for this chain, and devices on older app versions stop syncing.';
+
+function peerLabel(sync: PeerSync | null): string {
+  if (sync === PeerSync.InSync) return 'in sync';
+  if (sync === PeerSync.Diverged) return 'not in sync yet';
+  return 'not heard from';
+}
+
+/** Protocol, v4 bridge, device approval, per-device sync state and relay keys. */
+function renderSyncV5(config: SyncConfig): string {
+  if (!config.enabled || !config.chainId) return '';
+  const stored = readSyncState(loadJson<unknown>(SYNC_STATE_KEY, null), config.chainId);
+  if (stored.kind === 'newer') {
+    return `<div class="panel stack"><h2>Sync protocol</h2><p class="muted">${escapeHtml(NEWER_SYNC_STATE)}</p></div>`;
+  }
+  if (stored.kind === 'missing') return '';
+
+  const digest = vaultDigest(scopeFor(config.chainId).contents);
+  const view = describeSync(stored.state, knownV4Devices(config), digest);
+  const self = view.devices.find((device) => device.self);
+  const approval = view.mode === ChainMode.Approval;
+  const canManage = approval && self?.approved;
+  const v4Key = state.sync?.v4RelayKey() ?? null;
+  const bridge = view.bridge.on
+    ? `<p class="muted">Also syncing with devices on older app versions (v4 bridge). It ends when every device has updated, or on ${escapeHtml(new Date(view.bridge.endsAt).toLocaleDateString())}. ${view.bridge.waiting} device(s) have not updated yet.</p>
+       ${view.bridge.pending ? '<p class="muted">Checking whether devices on older versions share this chain. Nothing goes out in the old format until then.</p>' : ''}
+       <button id="end-bridge" type="button">Stop syncing with older versions</button>`
+    : `<p class="muted">v4 bridge off: ${escapeHtml(BRIDGE_REASONS[view.bridge.reason as BridgeEnd] || 'off')}.</p>`;
+  const devices = view.devices
+    .map((device) => {
+      const status = device.self ? 'this device' : peerLabel(device.sync);
+      const pending = approval && !device.approved;
+      const action =
+        canManage && !device.self
+          ? pending
+            ? `<button data-approve="${escapeHtml(device.id)}" type="button">Approve</button>`
+            : `<button class="danger" data-evict="${escapeHtml(device.id)}" type="button">Evict</button>`
+          : '';
+      return `
+        <div class="item">
+          <h3>${escapeHtml(device.name)}</h3>
+          <p class="muted">${escapeHtml(device.type)} · ${escapeHtml(status)}${pending ? ' · waiting for approval' : ''}</p>
+          <p class="small-code">${escapeHtml(device.nostr)}</p>
+          ${action}
+        </div>`;
+    })
+    .join('');
+
+  return `
+      <div class="panel stack">
+        <h2>Sync protocol v5</h2>
+        ${bridge}
+        <h3>Device approval</h3>
+        ${
+          approval
+            ? `<p class="muted">On. New devices wait until an approved device approves them.${self?.approved ? '' : ' This device is waiting for approval.'}</p>`
+            : `<p class="muted">Off. Anyone with the recovery phrase can add a device.</p>
+               <p class="muted">${escapeHtml(APPROVAL_WARNING)}</p>
+               <button id="enable-approval" type="button">Turn on device approval</button>`
+        }
+        <h3>Devices</h3>
+        <div class="stack">${devices || '<p class="muted">No v5 devices yet.</p>'}</div>
+        <h3>Relay keys</h3>
+        <p class="muted">For relays that only accept listed keys: each device above signs with its own key${v4Key ? ', and older versions use the chain key' : ''}.</p>
+        ${v4Key ? `<p class="small-code">${escapeHtml(v4Key)}</p>` : ''}
+      </div>`;
+}
+
+// ── Chains: extra chains, and which chains carry each collection ───────
+
+function chainLabel(config: SyncConfig, chainId: string): string {
+  if (chainId === config.chainId) return 'Default chain';
+  const extra = extraChains(config).find((chain) => chain.chainId === chainId);
+  return extra?.label || `Chain ${chainId.slice(0, 8)}`;
+}
+
+function renderChains(config: SyncConfig): string {
+  if (!config.enabled || !config.chainId) return '';
+  const chains = currentChains(config);
+  const rows = chains.ids
+    .map((chainId) => {
+      const sync = chainId === config.chainId ? state.sync : state.extraSyncs.get(chainId);
+      const status = sync?.connected ? 'connected' : 'not connected';
+      const leave =
+        chainId === config.chainId
+          ? ''
+          : `<button class="danger" data-leave-chain="${escapeHtml(chainId)}" type="button">Leave</button>`;
+      return `
+        <div class="item">
+          <h3>${escapeHtml(chainLabel(config, chainId))}</h3>
+          <p class="muted">${escapeHtml(status)}${sync?.lastError ? ` · ${escapeHtml(sync.lastError)}` : ''}</p>
+          <p class="small-code">${escapeHtml(chainId)}</p>
+          ${leave}
+        </div>`;
+    })
+    .join('');
+
+  const folders = getFolderState();
+  const names = new Map(folderTree(folders.folders).map((node) => [node.id, node.name]));
+  const bound = collectionChains(folders, getShares(), chains);
+  const collections = Object.entries(bound)
+    .map(([folderId, on]) => {
+      const boxes = chains.ids
+        .map((chainId) => {
+          const label = chainLabel(config, chainId);
+          return `<label><input type="checkbox" data-bind-folder="${escapeHtml(folderId)}" data-bind-chain="${escapeHtml(chainId)}" data-bind-name="${escapeHtml(label)}" ${on.includes(chainId) ? 'checked' : ''} /> ${escapeHtml(label)}</label>`;
+        })
+        .join('');
+      const note =
+        on.length > 1
+          ? `<p class="muted">On ${escapeHtml(on.map((id) => chainLabel(config, id)).join(', '))}: this device copies entries in this collection between these chains.</p>`
+          : on.length === 0
+            ? '<p class="muted">On no chain: its entries stay on this device.</p>'
+            : '';
+      return `
+        <div class="item">
+          <h3>${escapeHtml(names.get(folderId) || '')}</h3>
+          <div class="stack">${boxes}</div>
+          ${note}
+        </div>`;
+    })
+    .join('');
+
+  return `
+      <div class="panel stack">
+        <h2>Sync chains</h2>
+        <p class="muted">Each chain has its own recovery phrase and devices. The default chain carries everything outside collections; other chains carry only the collections you bind to them.</p>
+        <div class="stack">${rows}</div>
+        <h3>Collections</h3>
+        <p class="muted">A collection is a top-level folder. Choose the chains that carry it; its subfolders and entries follow it.</p>
+        <div class="stack">${collections || '<p class="muted">No collections yet. Create a top-level folder under Tools to make one.</p>'}</div>
+        <form id="add-chain-form" class="stack">
+          <h3>Add a chain</h3>
+          <input name="label" placeholder="Name" maxlength="64" />
+          <textarea name="mnemonic" placeholder="Recovery phrase, to join an existing chain"></textarea>
+          <div class="row">
+            <button type="submit" name="create">Create new chain</button>
+            <button type="submit" name="join">Join chain</button>
+          </div>
+        </form>
+      </div>`;
+}
+
+// ── Sync health: local only, nothing here leaves the device ────────────
+
+const MINUTE_MS = 60 * 1000;
+// Rows shown in the app; the export holds the whole journal.
+const JOURNAL_ROWS = 50;
+
+const RELAY_STATES: Record<RelayState, string> = {
+  [RelayState.Open]: 'connected',
+  [RelayState.Connecting]: 'connecting',
+  [RelayState.Closed]: 'disconnected',
+};
+
+/** The live report, or the stored journal while sync is not running. */
+function syncReport(config: SyncConfig): MonitorReport | null {
+  if (!config.enabled || !config.chainId) return null;
+  const live = state.sync?.report();
+  if (live) return live;
+  const stored = loadJson<unknown>(SYNC_JOURNAL_KEY, null);
+  return SyncMonitor.load(stored, config.chainId, { save() {} }).report();
+}
+
+// Names of v5 devices by id, for entries and alerts that carry an id prefix.
+function v5DeviceNames(config: SyncConfig): Array<{ id: string; name: string }> {
+  const stored = readSyncState(loadJson<unknown>(SYNC_STATE_KEY, null), config.chainId || '');
+  if (stored.kind !== 'ready') return [];
+  return Object.values(stored.state.roster.devices).map((card) => ({
+    id: card.id,
+    name: card.name || card.id.slice(0, 8),
+  }));
+}
+
+function nameOf(id: string, names: Array<{ id: string; name: string }>): string {
+  return names.find((device) => device.id.startsWith(id))?.name || id.slice(0, 8);
+}
+
+function alertText(alert: SyncAlert, names: Array<{ id: string; name: string }>): string {
+  const name = nameOf(alert.device || '', names);
+  switch (alert.kind) {
+    case AlertKind.DeviceJoined:
+      return `A new device joined this chain: ${name}. If you did not add it, turn on device approval and evict it.`;
+    case AlertKind.Divergence:
+      return `${name} has not matched this vault for over ${DIVERGENCE_ALERT_MS / MINUTE_MS} minutes, though it is online.`;
+    case AlertKind.NoWrites:
+      return `No relay has accepted a write for over ${WRITE_ALERT_MS / MINUTE_MS} minutes. Check your relays.`;
+  }
+}
+
+function renderSyncAlerts(config: SyncConfig): string {
+  const alerts = syncReport(config)?.alerts ?? [];
+  if (alerts.length === 0) return '';
+  const names = v5DeviceNames(config);
+  const joined = alerts.some((alert) => alert.kind === AlertKind.DeviceJoined);
+  return `
+      <div class="panel stack">
+        ${alerts.map((alert) => `<p class="status warn">${escapeHtml(alertText(alert, names))}</p>`).join('')}
+        ${joined ? '<button id="dismiss-sync-alerts" type="button">Dismiss</button>' : ''}
+      </div>`;
+}
+
+function journalText(entry: JournalEntry, names: Array<{ id: string; name: string }>): string {
+  const device = nameOf(entry.device || '', names);
+  const counts = `${entry.passkeys ?? 0} passkeys, ${entry.totp ?? 0} codes, ${entry.folders ?? 0} folders, ${entry.deletions ?? 0} deletions`;
+  const texts: Record<JournalKind, string> = {
+    [JournalKind.DeviceJoined]: `${device} joined the chain`,
+    [JournalKind.DeviceEvicted]: `${device} was evicted`,
+    [JournalKind.EpochRotated]: `Vault key replaced (epoch ${entry.epoch ?? 0})`,
+    [JournalKind.SnapshotPublished]: `Vault published: ${counts}`,
+    [JournalKind.SnapshotMerged]: `Vault from ${device} merged: ${counts}`,
+    [JournalKind.ConflictsResolved]: `${entry.conflicts ?? 0} differing entries from ${device} resolved`,
+    [JournalKind.RelayRejected]: `${entry.relay || ''} refused a write (${entry.reason || ''})`,
+    [JournalKind.DivergenceDetected]: `${device} has differed from this vault for over ${DIVERGENCE_ALERT_MS / MINUTE_MS} minutes`,
+    [JournalKind.DivergenceCleared]: `${device} matches this vault again`,
+  };
+  const repeat = entry.repeat ? ` (${entry.repeat} times)` : '';
+  return texts[entry.kind] + repeat;
+}
+
+/** Per-relay health, per-device view and the sync journal. */
+function renderSyncHealth(config: SyncConfig): string {
+  const report = syncReport(config);
+  if (!report) return '';
+  const names = v5DeviceNames(config);
+  const stored = readSyncState(loadJson<unknown>(SYNC_STATE_KEY, null), config.chainId || '');
+  const view =
+    stored.kind === 'ready'
+      ? describeSync(stored.state, knownV4Devices(config), vaultDigest(vaultContents()))
+      : null;
+
+  const relays = report.relays
+    .map((relay) => {
+      const parts = [RELAY_STATES[relay.state]];
+      if (relay.sent > 0) parts.push(`${relay.accepted} of ${relay.sent} writes accepted`);
+      if (relay.rttMs !== null) parts.push(`round trip ${relay.rttMs} ms`);
+      if (relay.lastAcceptedAt) {
+        parts.push(`last accepted ${new Date(relay.lastAcceptedAt).toLocaleTimeString()}`);
+      }
+      if (relay.lastRejection) {
+        parts.push(`last refused: ${relay.lastRejection.reason}`);
+      }
+      return `<div class="item"><h3>${escapeHtml(relay.url)}</h3><p class="muted">${escapeHtml(parts.join(' · '))}</p></div>`;
+    })
+    .join('');
+
+  const devices = (view?.devices ?? [])
+    .filter((device) => !device.self)
+    .map((device) => {
+      const seen = report.peers[device.id];
+      const parts = [peerLabel(device.sync)];
+      if (seen) parts.push(`last seen ${new Date(seen.at).toLocaleString()}`, `sync v${seen.v}`);
+      return `<div class="item"><h3>${escapeHtml(device.name)}</h3><p class="muted">${escapeHtml(parts.join(' · '))}</p></div>`;
+    });
+  if (stored.kind === 'ready' && stored.state.bridge.on) {
+    const chain = loadJson<SyncChain | null>(SYNC_DEVICES_KEY, null);
+    for (const device of chain?.devices ?? []) {
+      if (device.isThisDevice || device.id === config.deviceId) continue;
+      if (stored.state.upgraded.includes(device.id)) continue;
+      const seen = new Date(device.lastSeen).toLocaleString();
+      devices.push(
+        `<div class="item"><h3>${escapeHtml(device.name)}</h3><p class="muted">older version (v4 bridge) · last seen ${escapeHtml(seen)}</p></div>`
+      );
+    }
+  }
+
+  const journal = report.journal
+    .slice(-JOURNAL_ROWS)
+    .reverse()
+    .map(
+      (entry) =>
+        `<p class="muted">${escapeHtml(new Date(entry.at).toLocaleString())} · ${escapeHtml(journalText(entry, names))}</p>`
+    )
+    .join('');
+
+  return `
+      <div class="panel stack">
+        <h2>Sync health</h2>
+        <h3>Relays</h3>
+        <div class="stack">${relays || '<p class="muted">Not connected to any relay right now.</p>'}</div>
+        <h3>Devices</h3>
+        <div class="stack">${devices.join('') || '<p class="muted">No other devices yet.</p>'}</div>
+        <h3>Sync journal</h3>
+        <p class="muted">Kept on this device only and stored like your vault. It records no site names, accounts or keys.</p>
+        <div class="stack">${journal || '<p class="muted">Nothing recorded yet.</p>'}</div>
+        <button id="export-sync-journal" type="button" ${report.journal.length ? '' : 'disabled'}>Export journal</button>
+      </div>`;
+}
+
+async function runSyncAction(action: SyncAction, deviceId: string, done: string): Promise<void> {
+  try {
+    await state.sync?.act(action, deviceId);
+    setStatus(done);
+  } catch (error) {
+    setStatus(String(error instanceof Error ? error.message : error), 'bad');
+  }
 }
 
 function renderTools(): string {
@@ -2011,6 +2899,7 @@ function renderTools(): string {
             .join('')}
         </select>
       </div>
+      ${renderFolders()}
       <div class="panel stack">
         <h2>Backup</h2>
         <h3>Export</h3>
@@ -2110,6 +2999,45 @@ function renderTools(): string {
   `;
 }
 
+function renderFolders(): string {
+  const folders = getFolderState();
+  const tree = folderTree(folders.folders);
+  // Only folders above the cap can take a child.
+  const parents = tree.filter((node) => node.depth < MAX_FOLDER_DEPTH);
+  return `
+      <div class="panel stack">
+        <h2>Folders</h2>
+        <p class="muted">Group passkeys and 2FA codes, up to ${MAX_FOLDER_DEPTH} levels deep. Deleting a folder moves what it holds to its parent. Tap a vault item to file it.</p>
+        <form id="folder-create-form" class="stack">
+          <input name="name" placeholder="New folder name" maxlength="64" autocomplete="off" />
+          <div class="row">
+            <select name="parentId" aria-label="Parent folder">${folderOptions(parents, 'Top level', '')}</select>
+            <button class="primary" type="submit">Add folder</button>
+          </div>
+        </form>
+        <div class="stack">
+          ${tree
+            .map((node) => {
+              const id = escapeHtml(node.id);
+              const subtree = folderScope(folders.folders, node.id);
+              const targets = parents.filter((item) => !subtree.has(item.id));
+              return `
+            <div class="item stack folder-item depth-${node.depth}">
+              <form class="row" data-folder-rename="${id}">
+                <input name="name" value="${escapeHtml(node.name)}" maxlength="64" aria-label="Folder name" />
+                <button type="submit">Rename</button>
+              </form>
+              <div class="row">
+                <select data-folder-move="${id}" aria-label="Move to">${folderOptions(targets, 'Top level', node.parentId ?? '')}</select>
+                <button class="danger" data-folder-delete="${id}">Delete</button>
+              </div>
+            </div>`;
+            })
+            .join('')}
+        </div>
+      </div>`;
+}
+
 function renderLock(): string {
   return `
     <section class="lock">
@@ -2153,7 +3081,7 @@ function bindLongPress(el: HTMLElement, onLongPress: () => void): void {
   let startX = 0;
   let startY = 0;
   el.addEventListener('pointerdown', (event) => {
-    if ((event.target as HTMLElement).closest('button')) return;
+    if ((event.target as HTMLElement).closest('button, select')) return;
     startX = event.clientX;
     startY = event.clientY;
     longPressFired = false;
@@ -2174,6 +3102,21 @@ function bindLongPress(el: HTMLElement, onLongPress: () => void): void {
 }
 
 function bindVault(): void {
+  const folderSelect = document.getElementById('folder-filter') as HTMLSelectElement | null;
+  folderSelect?.addEventListener('change', () => {
+    state.folder = folderSelect.value;
+    updateTabContent();
+  });
+  document.querySelectorAll<HTMLSelectElement>('select[data-file-id]').forEach((select) => {
+    select.addEventListener('change', () => {
+      const kind = select.dataset.fileKind === 'passkey' ? 'passkey' : 'totp';
+      const id = select.dataset.fileId || '';
+      editFolders(
+        (folders) => fileRecord(folders, kind, id, select.value || null),
+        'Folder updated.'
+      );
+    });
+  });
   document.querySelectorAll<HTMLElement>('[data-copy]').forEach((button) => {
     button.addEventListener('click', () => copyText(button.dataset.copy || ''));
   });
@@ -2191,7 +3134,7 @@ function bindVault(): void {
   });
   document.querySelectorAll<HTMLElement>('[data-expand]').forEach((card) => {
     card.addEventListener('click', (event) => {
-      if (longPressFired || (event.target as HTMLElement).closest('button')) return;
+      if (longPressFired || (event.target as HTMLElement).closest('button, select')) return;
       const id = card.dataset.expand || '';
       if (state.expanded.has(id)) state.expanded.delete(id);
       else state.expanded.add(id);
@@ -2246,9 +3189,11 @@ function bindSync(): void {
     );
   });
   document.getElementById('sync-now')?.addEventListener('click', () => {
-    state.sync?.retryPending();
-    void state.sync?.broadcastUpdate();
-    void state.sync?.requestSync().then(() => setStatus('Sync requested.'));
+    allSyncs().forEach((sync) => sync.retryPending());
+    void broadcastAll();
+    void Promise.all(allSyncs().map((sync) => sync.requestSync())).then(() =>
+      setStatus('Sync requested.')
+    );
   });
   document.getElementById('leave-sync')?.addEventListener('click', leaveSync);
   document.getElementById('copy-phrase')?.addEventListener('click', () => {
@@ -2265,9 +3210,111 @@ function bindSync(): void {
     const raw = (document.getElementById('relay-list') as HTMLTextAreaElement).value;
     setRelays(raw);
   });
+  document.getElementById('end-bridge')?.addEventListener('click', async () => {
+    const message = 'Devices on older app versions will stop syncing with this one.';
+    if (!(await confirmDialog('Stop syncing with older versions?', message))) return;
+    await runSyncAction(SyncAction.EndBridge, '', 'Stopped syncing with older versions.');
+  });
+  document.getElementById('dismiss-sync-alerts')?.addEventListener('click', async () => {
+    const config = getSyncConfig();
+    if (state.sync) {
+      state.sync.dismissAlerts();
+    } else if (config.chainId) {
+      const stored = loadJson<unknown>(SYNC_JOURNAL_KEY, null);
+      const monitor = SyncMonitor.load(stored, config.chainId, {
+        save: (record) => saveJson(SYNC_JOURNAL_KEY, record),
+      });
+      monitor.dismiss();
+      await monitor.flush();
+    }
+    render();
+  });
+  document.getElementById('export-sync-journal')?.addEventListener('click', () => {
+    const report = syncReport(getSyncConfig());
+    if (!report) return;
+    saveBackupFile(backupFileName('fenko-vault-sync-journal'), journalExport(report.journal));
+    setStatus('Sync journal exported.');
+  });
+  document.getElementById('add-chain-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const join = ((event as SubmitEvent).submitter as HTMLButtonElement | null)?.name === 'join';
+    const origin = join ? ChainOrigin.Joined : ChainOrigin.Created;
+    void addExtraChain(event.currentTarget as HTMLFormElement, origin).catch((error) =>
+      setStatus(String(error), 'bad')
+    );
+  });
+  document
+    .querySelectorAll<HTMLElement>('[data-leave-chain]')
+    .forEach((button) =>
+      button.addEventListener('click', () => void leaveExtraChain(button.dataset.leaveChain || ''))
+    );
+  document.querySelectorAll<HTMLInputElement>('[data-bind-chain]').forEach((box) =>
+    box.addEventListener('change', () => {
+      const { bindFolder, bindChain: chainId, bindName } = box.dataset;
+      if (!bindFolder || !chainId) return;
+      void bindChain(bindFolder, chainId, box.checked, bindName || '');
+    })
+  );
+  document.getElementById('enable-approval')?.addEventListener('click', async () => {
+    if (!(await confirmDialog('Turn on device approval?', APPROVAL_WARNING))) return;
+    await runSyncAction(SyncAction.EnableApproval, '', 'Device approval is on.');
+  });
+  document.querySelectorAll<HTMLElement>('[data-approve]').forEach((button) =>
+    button.addEventListener('click', () => {
+      void runSyncAction(SyncAction.Approve, button.dataset.approve || '', 'Device approved.');
+    })
+  );
+  document.querySelectorAll<HTMLElement>('[data-evict]').forEach((button) =>
+    button.addEventListener('click', async () => {
+      const message =
+        'It stops receiving your vault. It keeps working copies of passkeys it already received until each is re-registered at its site.';
+      if (!(await confirmDialog('Evict this device?', message))) return;
+      await runSyncAction(SyncAction.Evict, button.dataset.evict || '', 'Device evicted.');
+    })
+  );
+}
+
+function bindFolders(): void {
+  document.getElementById('folder-create-form')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget as HTMLFormElement);
+    const name = String(form.get('name') || '');
+    const parentId = String(form.get('parentId') || '') || null;
+    editFolders((folders) => createFolder(folders, name, parentId), 'Folder added.');
+  });
+  document.querySelectorAll<HTMLFormElement>('form[data-folder-rename]').forEach((form) => {
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const id = form.dataset.folderRename || '';
+      const name = String(new FormData(form).get('name') || '');
+      editFolders((folders) => renameFolder(folders, id, name), 'Folder renamed.');
+    });
+  });
+  document.querySelectorAll<HTMLSelectElement>('select[data-folder-move]').forEach((select) => {
+    select.addEventListener('change', () => {
+      const id = select.dataset.folderMove || '';
+      const moved = editFolders(
+        (folders) => moveFolder(folders, id, select.value || null),
+        'Folder moved.'
+      );
+      if (!moved) render();
+    });
+  });
+  document.querySelectorAll<HTMLElement>('[data-folder-delete]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      const id = button.dataset.folderDelete || '';
+      const name = folderTree(getFolderState().folders).find((node) => node.id === id)?.name;
+      const ok = await confirmDialog(
+        `Delete folder ${name || ''}?`,
+        'What it holds moves to its parent folder. Nothing in it is deleted.'
+      );
+      if (ok) editFolders((folders) => deleteFolder(folders, id), 'Folder deleted.');
+    });
+  });
 }
 
 function bindTools(): void {
+  bindFolders();
   document.querySelectorAll<HTMLElement>('[data-restore-bin]').forEach((button) => {
     button.addEventListener('click', () => {
       restoreFromBin(Number(button.dataset.restoreBin));
@@ -2315,8 +3362,9 @@ function bindTools(): void {
     if (!confirm('Wipe all local vault data?')) return;
     localStorage.clear();
     window.AndroidBridge?.resetVault?.();
-    state.sync?.stop();
+    allSyncs().forEach((sync) => sync.stop());
     state.sync = null;
+    state.extraSyncs.clear();
     setStatus('Vault wiped.', 'warn');
   });
 }
@@ -2372,7 +3420,7 @@ function setupPullToRefresh(): void {
       void (async () => {
         try {
           if (state.sync) {
-            await state.sync.requestSync();
+            await Promise.all(allSyncs().map((sync) => sync.requestSync()));
             setStatus('Sync requested.');
           } else {
             setStatus('Refreshed.');
@@ -2396,7 +3444,7 @@ window.__fenkoNativeRefresh = (snapshot?: string) => {
   mergeNativeSnapshot(snapshot);
   repairPasskeyIds();
   if (before !== JSON.stringify([getPasskeys(), getTotpEntries()])) {
-    void state.sync?.broadcastUpdate();
+    void broadcastAll();
     render();
   }
 };
@@ -2408,7 +3456,7 @@ async function boot(): Promise<void> {
   const repaired = repairPasskeyIds();
   state.unlocked = !localStorage.getItem(LOCKED_FLAG_KEY);
   if (state.unlocked) await bootSync();
-  if (repaired) void state.sync?.broadcastUpdate();
+  if (repaired) void broadcastAll();
   render();
   mirrorVaultToAndroid();
   setupPullToRefresh();

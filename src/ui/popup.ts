@@ -6,6 +6,15 @@
 
 import jsQR from 'jsqr';
 import { materialize, parseImport } from '../porting';
+import { exporterApp } from '../porting/export';
+import { buildBackup, buildEnvelope, checkBackupPassword } from '../porting/backup-format';
+import {
+  folderLookup,
+  folderScope,
+  folderTree,
+  readFolderState,
+  type FolderState,
+} from '../sync/folders';
 import {
   base32Decode,
   buildOtpauth,
@@ -17,7 +26,6 @@ import { formatCount, initAndLocalize, t } from '../i18n';
 import { initTheme } from '../theme';
 import { resolveSiteIcon } from '../site-icons';
 import { checkVaultSecret } from '../crypto/vault-secret';
-import { checkBackupPassword } from '../crypto/backup-format';
 
 (function () {
   'use strict';
@@ -44,7 +52,6 @@ import { checkBackupPassword } from '../crypto/backup-format';
   }
 
   const VAULT_WARNING_DISMISSED_KEY = 'vault_warning_dismissed';
-  const EXPORT_VERSION = '1.0';
   const SETUP_SKIPPED_KEY = 'master_password_setup_skipped';
 
   interface PopupTotpEntry {
@@ -76,6 +83,7 @@ import { checkBackupPassword } from '../crypto/backup-format';
   let filterTotpBtn: HTMLButtonElement;
   let vaultWarningEl: HTMLElement;
   let vaultWarningDismissBtn: HTMLButtonElement;
+  let folderFilterEl: HTMLSelectElement;
 
   // Screen elements
   let lockScreen: HTMLElement;
@@ -89,6 +97,11 @@ import { checkBackupPassword } from '../crypto/backup-format';
   const codeCache = new Map<string, { code: string; expiresAt: number }>();
   const hotpRequests = new Map<string, Promise<string | undefined>>();
   const VAULT_FILTERS_KEY = 'vault_filters';
+  const FOLDER_FILTER_KEY = 'vault_folder_filter';
+  // Indents a folder option by depth, since <option> ignores CSS padding.
+  const FOLDER_INDENT = '\u00a0\u00a0\u00a0';
+  let folderState: FolderState = { folders: [], memberships: [] };
+  let selectedFolder = '';
 
   // Initialize popup when DOM is loaded
   document.addEventListener('DOMContentLoaded', async () => {
@@ -310,6 +323,8 @@ import { checkBackupPassword } from '../crypto/backup-format';
         filters.passkeys = stored.passkeys !== false;
         filters.totp = stored.totp !== false;
       }
+      const folder = (await chrome.storage.local.get(FOLDER_FILTER_KEY))[FOLDER_FILTER_KEY];
+      selectedFolder = typeof folder === 'string' ? folder : '';
     } catch (error) {
       console.error('Failed to read vault filters:', error);
     }
@@ -417,6 +432,7 @@ import { checkBackupPassword } from '../crypto/backup-format';
     filterTotpBtn = document.getElementById('filter-totp') as HTMLButtonElement;
     vaultWarningEl = document.getElementById('vault-warning') as HTMLElement;
     vaultWarningDismissBtn = document.getElementById('vault-warning-dismiss') as HTMLButtonElement;
+    folderFilterEl = document.getElementById('folder-filter') as HTMLSelectElement;
   }
 
   function createConfirmModal(): void {
@@ -520,6 +536,11 @@ import { checkBackupPassword } from '../crypto/backup-format';
     if (vaultWarningDismissBtn) {
       vaultWarningDismissBtn.addEventListener('click', dismissVaultWarning);
     }
+
+    folderFilterEl.addEventListener('change', () => void selectFolder(folderFilterEl.value));
+    document.getElementById('manage-folders-btn')?.addEventListener('click', () => {
+      chrome.tabs.create({ url: chrome.runtime.getURL('options.html#folders') });
+    });
   }
 
   function handleSearch(): void {
@@ -604,15 +625,18 @@ import { checkBackupPassword } from '../crypto/backup-format';
       noResultsEl.hidden = true;
       vaultListEl.style.display = 'none';
 
-      const [passkeyResult, totpResult] = await Promise.all([
+      const [passkeyResult, totpResult, folderResult] = await Promise.all([
         chrome.runtime.sendMessage({ type: 'LIST_PASSKEYS' }),
         chrome.runtime.sendMessage({ type: 'LIST_TOTP_ENTRIES' }),
+        chrome.runtime.sendMessage({ type: 'LIST_FOLDERS' }),
       ]);
       if (!passkeyResult.success || !totpResult.success) {
         throw new Error(passkeyResult.error || totpResult.error || 'Failed to load vault');
       }
       allPasskeys = (passkeyResult.passkeys || []) as PopupPasskey[];
       allTotpEntries = (totpResult.entries || []) as PopupTotpEntry[];
+      // Folders only organise the list; failing to read them shows it unfiled.
+      folderState = readFolderState(folderResult?.success ? folderResult : null);
 
       loadingEl.style.display = 'none';
       renderVault();
@@ -664,6 +688,7 @@ import { checkBackupPassword } from '../crypto/backup-format';
   function renderVault(): void {
     if (!vaultListEl) return;
     updateVaultCount();
+    renderFolderFilter();
 
     const query = searchInput.value.trim().toLowerCase();
     const totalStored = allPasskeys.length + allTotpEntries.length;
@@ -678,19 +703,26 @@ import { checkBackupPassword } from '../crypto/backup-format';
     }
     emptyStateEl.style.display = 'none';
 
-    const visibleTotp = filters.totp ? filterTotpEntries(allTotpEntries, query) : [];
-    const visiblePasskeys = filters.passkeys
-      ? query
-        ? filterAndSortPasskeys(allPasskeys, query)
-        : [...allPasskeys].sort((a, b) => getCreatedAtTimestamp(b) - getCreatedAtTimestamp(a))
+    const inFolder = folderFilter();
+    const visibleTotp = filters.totp
+      ? filterTotpEntries(allTotpEntries, query).filter((entry) => inFolder('totp', entry.id))
       : [];
+    const visiblePasskeys = (
+      filters.passkeys
+        ? query
+          ? filterAndSortPasskeys(allPasskeys, query)
+          : [...allPasskeys].sort((a, b) => getCreatedAtTimestamp(b) - getCreatedAtTimestamp(a))
+        : []
+    ).filter((passkey) => inFolder('passkey', passkey.id));
 
     if (visibleTotp.length === 0 && visiblePasskeys.length === 0) {
       vaultListEl.style.display = 'none';
       vaultListEl.innerHTML = '';
       noResultsTextEl.textContent = query
         ? t('popupNoResults', { query })
-        : t('popupFilterAllHidden');
+        : selectedFolder
+          ? t('popupFolderEmpty')
+          : t('popupFilterAllHidden');
       noResultsEl.hidden = false;
       return;
     }
@@ -754,6 +786,7 @@ import { checkBackupPassword } from '../crypto/backup-format';
           <span class="label">${t('popupKeyId')}</span>
           <span class="value">${popupEscapeHtml(credentialIdShort)}</span>
         </div>
+        ${folderRow('passkey', passkey.id)}
         <div class="passkey-backup">
           <label class="passkey-backup-row">
             <span class="passkey-backup-title">${t('popupSyncedPasskey')}</span>
@@ -786,6 +819,7 @@ import { checkBackupPassword } from '../crypto/backup-format';
     });
 
     setupBackupToggle(div, passkey);
+    setupFolderSelect(div, 'passkey', passkey.id);
 
     const expandBtn = div.querySelector('.expand-btn') as HTMLButtonElement;
     const details = div.querySelector('.passkey-details') as HTMLElement;
@@ -803,6 +837,93 @@ import { checkBackupPassword } from '../crypto/backup-format';
     });
 
     return div;
+  }
+
+  // ==================== FOLDERS ====================
+
+  /** Folder options, indented by depth, after a leading option for `rootLabel`. */
+  function folderOptions(rootLabel: string, selected: string): string {
+    const options = folderTree(folderState.folders).map(
+      (node) =>
+        `<option value="${popupEscapeHtml(node.id)}" ${node.id === selected ? 'selected' : ''}>` +
+        `${FOLDER_INDENT.repeat(node.depth - 1)}${popupEscapeHtml(node.name)}</option>`
+    );
+    return [`<option value="">${popupEscapeHtml(rootLabel)}</option>`, ...options].join('');
+  }
+
+  function renderFolderFilter(): void {
+    const tree = folderTree(folderState.folders);
+    // The chosen folder may have been deleted, here or on another device.
+    if (selectedFolder && !tree.some((node) => node.id === selectedFolder)) {
+      selectedFolder = '';
+    }
+    folderFilterEl.innerHTML = folderOptions(t('popupAllFolders'), selectedFolder);
+    folderFilterEl.value = selectedFolder;
+  }
+
+  /** Whether a record sits in the chosen folder or below it. Everything, when none is chosen. */
+  function folderFilter(): (kind: 'passkey' | 'totp', id: string) => boolean {
+    if (!selectedFolder) {
+      return () => true;
+    }
+    const scope = folderScope(folderState.folders, selectedFolder);
+    const folderOf = folderLookup(folderState);
+    return (kind, id) => scope.has(folderOf(kind, id));
+  }
+
+  async function selectFolder(folderId: string): Promise<void> {
+    selectedFolder = folderId;
+    renderVault();
+    try {
+      await chrome.storage.local.set({ [FOLDER_FILTER_KEY]: folderId });
+    } catch (error) {
+      console.error('Failed to persist folder filter:', error);
+    }
+  }
+
+  /** The "Folder" row in a record's details; empty until the vault has folders. */
+  function folderRow(kind: 'passkey' | 'totp', id: string): string {
+    if (folderTree(folderState.folders).length === 0) {
+      return '';
+    }
+    const current = folderLookup(folderState)(kind, id) ?? '';
+    return `
+        <label class="passkey-detail-row">
+          <span class="label">${t('popupFolder')}</span>
+          <select class="record-folder">${folderOptions(t('popupNoFolder'), current)}</select>
+        </label>`;
+  }
+
+  function setupFolderSelect(div: HTMLElement, kind: 'passkey' | 'totp', id: string): void {
+    const select = div.querySelector('.record-folder') as HTMLSelectElement | null;
+    if (!select) {
+      return;
+    }
+    select.addEventListener('click', (e) => e.stopPropagation());
+    select.addEventListener('change', async () => {
+      const previous = folderLookup(folderState)(kind, id) ?? '';
+      select.disabled = true;
+      try {
+        const response = await chrome.runtime.sendMessage({
+          type: 'EDIT_FOLDERS',
+          payload: { action: 'file', recordKind: kind, recordId: id, folderId: select.value },
+        });
+        if (!response?.success) {
+          throw new Error(response?.error || 'Update failed');
+        }
+        folderState = readFolderState(response);
+        showNotification(t('popupFolderSaved'));
+        // A filtered list no longer shows a record moved out of its folder.
+        if (selectedFolder) {
+          renderVault();
+        }
+      } catch (error) {
+        select.value = previous;
+        showNotification(t('popupFolderFailed', { error: (error as Error).message }), 'error');
+      } finally {
+        select.disabled = false;
+      }
+    });
   }
 
   /** Where this passkey's backup flags came from, in words. */
@@ -961,12 +1082,16 @@ import { checkBackupPassword } from '../crypto/backup-format';
     if (password === null) return;
 
     try {
-      const [passkeyResult, totpResult] = await Promise.all([
+      const [passkeyResult, totpResult, folderResult] = await Promise.all([
         chrome.runtime.sendMessage({ type: 'LIST_PASSKEYS' }),
         chrome.runtime.sendMessage({ type: 'LIST_TOTP_ENTRIES' }),
+        chrome.runtime.sendMessage({ type: 'LIST_FOLDERS' }),
       ]);
-      if (!passkeyResult.success || !totpResult.success) {
-        throw new Error(passkeyResult.error || totpResult.error || 'Failed to load vault');
+      // A backup that silently drops the folders is worse than no backup yet.
+      if (!passkeyResult.success || !totpResult.success || !folderResult?.success) {
+        throw new Error(
+          passkeyResult.error || totpResult.error || folderResult?.error || 'Failed to load vault'
+        );
       }
       const passkeys = (passkeyResult.passkeys || []) as PopupPasskey[];
       const totpEntries = (totpResult.entries || []) as unknown[];
@@ -976,10 +1101,7 @@ import { checkBackupPassword } from '../crypto/backup-format';
         return;
       }
 
-      const exportData = {
-        version: EXPORT_VERSION,
-        exportType: 'full',
-        exportedAt: new Date().toISOString(),
+      const vault = {
         passkeys: passkeys.map((p) => ({
           id: p.id,
           credentialId: p.credentialId,
@@ -993,11 +1115,13 @@ import { checkBackupPassword } from '../crypto/backup-format';
           counter: p.counter,
           lastUsed: p.lastUsed,
           prfKey: p.prfKey,
+          algorithm: p.algorithm,
         })),
         totpEntries,
+        ...readFolderState(folderResult),
       };
 
-      const plaintext = JSON.stringify(exportData);
+      const plaintext = JSON.stringify(buildBackup(vault, exporterApp()));
 
       const encResponse = await chrome.runtime.sendMessage({
         type: 'ENCRYPT_BACKUP',
@@ -1009,20 +1133,15 @@ import { checkBackupPassword } from '../crypto/backup-format';
         return;
       }
 
-      const encryptedBackup = {
-        encrypted: true,
-        version: EXPORT_VERSION,
-        exportedAt: new Date().toISOString(),
-        passkeyCount: passkeys.length,
-        totpCount: totpEntries.length,
-        // The ciphertext and how its key was derived (src/crypto/backup-crypto.ts).
-        algorithm: encResponse.encrypted.algorithm,
-        kdf: encResponse.encrypted.kdf,
-        kdfParams: encResponse.encrypted.kdfParams,
-        salt: encResponse.encrypted.salt,
-        iv: encResponse.encrypted.iv,
-        data: encResponse.encrypted.data,
-      };
+      const encryptedBackup = buildEnvelope(
+        {
+          ciphertext: encResponse.encrypted.data,
+          iv: encResponse.encrypted.iv,
+          salt: encResponse.encrypted.salt,
+          kdf: encResponse.encrypted.kdf,
+        },
+        exporterApp()
+      );
 
       downloadJson(encryptedBackup, `passkey-vault-backup-${getDateString()}.json`);
       await chrome.runtime.sendMessage({ type: 'COMPLETE_UPGRADE_BACKUP' });
@@ -1225,6 +1344,7 @@ import { checkBackupPassword } from '../crypto/backup-format';
           ${detailRow(t('popupTotpDigits'), String(entry.digits))}
           ${periodRow}
           ${detailRow(t('popupAdded'), dateStr)}
+          ${folderRow('totp', entry.id)}
         </div>
       </div>
     `;
@@ -1254,6 +1374,8 @@ import { checkBackupPassword } from '../crypto/backup-format';
       e.stopPropagation();
       deleteTotpEntry(entry);
     });
+
+    setupFolderSelect(div, 'totp', entry.id);
 
     return div;
   }

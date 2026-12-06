@@ -12,6 +12,10 @@ export interface LegacyVaultContents {
   passkeys?: unknown[];
   totpEntries?: unknown[];
   syncConfig?: Record<string, unknown>;
+  /** The stores 0.13 added: folders, the sync journal and extra chain seeds. */
+  folders?: Record<string, unknown>;
+  syncJournal?: Record<string, unknown>;
+  chainSeeds?: Record<string, string>;
 }
 
 function seal(plaintext: string, key: Buffer) {
@@ -58,6 +62,15 @@ function sealVault(key: Buffer, kdf: Record<string, unknown>, contents: LegacyVa
   if (contents.syncConfig) {
     storage.passext_encrypted_sync_config = seal(JSON.stringify(contents.syncConfig), key);
   }
+  if (contents.folders) {
+    storage.passext_encrypted_folders = seal(JSON.stringify(contents.folders), key);
+  }
+  if (contents.syncJournal) {
+    storage.passext_encrypted_sync_journal = seal(JSON.stringify(contents.syncJournal), key);
+  }
+  if (contents.chainSeeds) {
+    storage.passext_encrypted_chain_seeds = seal(JSON.stringify(contents.chainSeeds), key);
+  }
   return storage;
 }
 
@@ -67,4 +80,11 @@ export const ENCRYPTED_VAULT_VALUES = [
   'passext_encrypted_passkeys',
   'passext_encrypted_totp_entries',
   'passext_encrypted_sync_config',
+];
+
+/** The encrypted values 0.13 added, which a re-key must carry over as well. */
+export const ENCRYPTED_VAULT_VALUES_0_13 = [
+  'passext_encrypted_folders',
+  'passext_encrypted_sync_journal',
+  'passext_encrypted_chain_seeds',
 ];

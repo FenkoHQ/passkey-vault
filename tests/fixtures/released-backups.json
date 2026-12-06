@@ -1,0 +1,80 @@
+{
+  "comment": "Encrypted backups written by the released writers (src/crypto/encryption.ts at 0.12.1 and 0.13.1), frozen. Fake credentials only.",
+  "password": "old8char",
+  "passkey": {
+    "id": "fixture-credential",
+    "credentialId": "fixture-credential",
+    "type": "public-key",
+    "rpId": "example.com",
+    "origin": "https://example.com",
+    "user": {
+      "id": "dXNlcg",
+      "name": "fixture@example.com",
+      "displayName": "Fixture"
+    },
+    "privateKey": "not-a-real-key",
+    "publicKey": "not-a-real-key",
+    "createdAt": 1700000000000,
+    "counter": 3
+  },
+  "totp": {
+    "id": "fixture-totp",
+    "type": "totp",
+    "issuer": "Example",
+    "account": "fixture",
+    "secretB64": "SGk=",
+    "algorithm": "SHA1",
+    "digits": 6,
+    "period": 30,
+    "counter": 0,
+    "createdAt": 1700000000000
+  },
+  "folders": {
+    "folders": [
+      {
+        "id": "work",
+        "name": "Work",
+        "parentId": null,
+        "createdAt": 1,
+        "updatedAt": 2
+      }
+    ],
+    "memberships": [
+      {
+        "recordKind": "totp",
+        "recordId": "fixture-totp",
+        "folderId": "work",
+        "updatedAt": 3
+      }
+    ]
+  },
+  "extension_0_12": {
+    "encrypted": true,
+    "version": "1.0",
+    "exportedAt": "2026-07-01T00:00:00.000Z",
+    "passkeyCount": 1,
+    "totpCount": 1,
+    "data": "z9dGJSd9O+Sm395hTOJWAT3gXa6rqZB/QQTZxFZiL+m7ZfhJok00KwHXG8i7KrKCJjJTu5SAu4c/zwwHbBvu6Pdt8YeCyb/UxxFn2nohXF0umfkPBUwlP2Vyd75gHzZv5WbEY19dih+M3GI+7KtETbOfp5uRe8P/qO3ADLDNaQbRkM4uQpLNl3LPvC9UEbfHzR6JlUp5iCCSlr45Jbw/cs2Sr5QcARXTK/bHmK+KEUt/ptZqi823mWD0okfn8IN+z9DKx1jIF1lncWOeRe0F0RinPisrYT2bYw+ILtvcaZYglWblSGbX9e9qwQEwF9mVmsNupKi7XIi+m/ZVXzqHXy9CR1fbSm1rwx0pz+KdjDaj6DlYVSEjrUuUxCH4Kr7yraszqVyYDD9EnjUug2468A7VnbdLuqBOGwUGqyVjRK+GY4QsT46uAp2WxUGIi4FFBYbfwHVRA+/jTHCYRK2bnV2ez61PYrox/Hj9lR5rNJJYoSqT2uuD770K/Xsrs13irWgJYBoqWfiN+IvjEDWZRaRKPm1EXTk6sr6loRBlT7eG/++QyLLjYxz5azXcQ9fLMQVoh3oHT9dgN6I0vvpjBeu21/TZ+I4IDBasNBS+en1EeIYBdukIjW3dLra68zOIt+FoILwUluFHXO0oklXsfrUsk4Ezb1ibWHHjuCg0byToc3tk1f918kIWQ7pz17kK1H9WMeAcWL94QjkYEWKyL9zKTD7HqXCc8z0VziRLQxhvfW0TQIo/mE9rlq8A9tY5IVth4OpRR8Qv",
+    "iv": "pH99xl2O//6X8Fgl",
+    "salt": "uVLuBmRWPEHXq0HGWr0B9H1TgIoP2iNOeQYi+94ueQg=",
+    "algorithm": "AES-256-GCM"
+  },
+  "extension_0_13": {
+    "format": "fenko-vault-backup",
+    "formatVersion": 2,
+    "app": {
+      "platform": "chrome",
+      "version": "0.13.1"
+    },
+    "exportedAt": "2026-12-06T10:39:46.894Z",
+    "encryption": {
+      "kdf": "PBKDF2",
+      "hash": "SHA-256",
+      "iterations": 100000,
+      "cipher": "AES-256-GCM",
+      "salt": "VBD4aalKUIVuRI25l0xHyaewQ34vvJqsZaccRHSnC7Q=",
+      "iv": "D7z5Lkzj68kGdQUo"
+    },
+    "ciphertext": "4HRxCA4BRUeuU/7XitYoFgweflTkBKkI2ySWkmBxmugYz2jBGJPJaEINPN5rqrKOejrdvqXx1q37gwcsGN8iGZ03bSsM4Hj6CCI7mjgOEvlZk0/TTAaKFxsTz/DHdIx6fUmujQwqVtlU8SOjnPlkanoVNn+TgY2hUFVHd2ncDOCjlPmCGpip8IhSTW7xLWHMg0y1cLCMA3VDRbs0YO+iBScIlzKJKhUkDPrKcFSZC+SWkvvDSSxXKWH0K/uj1PwZOWfFZ9OsnVYhiRE3iFG3La7CeqzKTN6RLXIkPknnXc8dEhCl749tBUEhk0xbYX3Ml16XPb4BRtZPSe/xwWJlcRh6ldD+k7SWOXU6fLAb3MfYEJjuXB2fTPLWnlDthQc+ftzXRgRtgd0PWoOtqCAVMZcigPThnSQmj563e9QrF2QQ1iQvk7dDS2AdjyNaycxo2HBb0Q0DJjGz4t0FTzWsANYayP1UtF4btTjzjaK8b7GZNIjotRsWEoe0tM3CX0Qf5tFGSyyukZfdqMn2Xj4xQS2t7w/wpxG2Ny7ng5/4/Baqr/yz8HKx4QZ5iNGAVjI7LLXttG2YyqtBEKN5tfmuw2GlvC04jgYL3KxW+7BNkJ0kFpPVMts89ZPvxp7qyu+QGijC0BqaAqeGVIYx3INvcYJ+LCK9Jb9+RXucddinapCAOPQ/e47nLhvtNNMX5YItspdBd0ppcOK04bxDHqKfo3449bziB7GbUQLqyJjtGoKxHdO0VIZIJIp2MkuevWnjuh+iUsQIskfdx5pdOQiLWFTcY+q0HCYP+I7c+imCYTQvHZQQSC4NkTBik+VAfOqIOhCSyxsL818jXxvrIg02hSrR+lcBhDjgjUYoctRglb4IpU7WnHCgVQMleT2KS1rdNz/dviN1Td3VdKfg75G8JhJMB3V85qFu9HtGgL8zYcrEc+t19vjxBWiYNdMCO6JMumJ5ifG+RMNlUE+05651TVD/ZwIo4nkGg/nkkqD+zkLBm/BnLsqMS+aDco5yPzJ+nY9lVp5kvcx2ibWCnIkUELEiDjWj9FjFN4egjxzCWYMU2FQ3W9xQSNaXVExQQqkcZ59KrPi9ZQgcrdlsjaw+JBfLsMyBK5S3h88ddWgC1aeV9N3+pPk="
+  }
+}

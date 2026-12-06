@@ -403,6 +403,28 @@ h3 {
   opacity: 0.55;
 }
 
+/* ---------- Folders ---------- */
+.folder-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px var(--gutter);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.folder-bar .folder-filter,
+.record-folder {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.folder-manage-btn {
+  flex-shrink: 0;
+  padding: 6px 8px;
+}
+
 .totp-add-btn {
   gap: 6px;
   padding: 6px 12px;
@@ -2168,4 +2190,28 @@ html:has(.sync-settings) {
 .drag-over {
   border-color: var(--accent) !important;
   background: var(--accent-soft) !important;
+}
+
+/* Sync v5 settings: relay keys are 64 hex characters */
+.sync-v5 .relay-key {
+  margin: 6px 0;
+  font-size: 12px;
+}
+
+.sync-v5 .relay-key code {
+  display: block;
+  word-break: break-all;
+}
+
+/* Sync health: alerts above the tabs, relay and device rows */
+.sync-alerts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.sync-health-row .device-meta {
+  flex-wrap: wrap;
+  gap: 6px;
 }

@@ -68,6 +68,8 @@ Intercepts WebAuthn API calls and stores passkeys locally, bypassing the browser
 
 ## Installation
 
+Already using Fenko Vault? Read the [upgrade guide](docs/UPGRADING.md) before updating your devices.
+
 ### Chrome, Edge, Brave, Opera
 
 [Install from the Chrome Web Store](https://chromewebstore.google.com/detail/passkey-vault/lopekoolgoijpmaidblgfgelbkfkgmod). The same listing covers all Chromium-based browsers.
@@ -117,7 +119,7 @@ Every development build has the extension ID `opnaemnnjkoolijgdldhjfinpjmhkagi`,
 ## How it works
 
 1. A content script injects into every page and overrides the native WebAuthn API
-2. On `credentials.create()`, the background script generates an ECDSA P-256 key pair, creates a valid attestation response, and stores the passkey
+2. On `credentials.create()`, the background script generates an ES256 (ECDSA P-256) key pair, or an ML-DSA-44 or ML-DSA-65 key pair when the site lists one of those before ES256, creates a valid attestation response, and stores the passkey. ML-DSA issuance can be turned off under Advanced settings. The Android and iOS providers sign with ES256 and ML-DSA passkeys and create ES256 ones
 3. On `credentials.get()`, it signs the challenge with the stored private key using proper CBOR encoding
 4. The popup reads directly from `chrome.storage.local` — no background message passing for display
 5. TOTP codes are derived locally from each entry's secret using HMAC-SHA1/256/512; the popup caches the current code and refreshes it once per second while the vault is open
@@ -149,6 +151,23 @@ Cross-device sync is optional and off by default. When you enable it, your devic
 | `wss://relay.nostr.band` | nostr.band |
 
 You can add or remove relays in the extension options. On restricted networks, whitelisting `vaultsync.fenko.nz` (WebSocket, port 443) is enough for sync to work.
+
+**Sync v5.** Devices now sync with protocol v5. It uses the same recovery phrase, so updating needs no action. What changes:
+
+- Each device has its own keys, generated on the device and never derived from the phrase. Every message carries a post-quantum signature (ML-DSA-65) inside the encryption, and each device publishes under its own Nostr key.
+- Relays no longer see a chain ID. Events are tagged with a value derived from the phrase that changes every 30 days.
+- Folders, folder membership and each passkey's key type sync with the entries. Edits are ordered by a hybrid logical clock: an edit made after seeing another device's edit wins even when its clock runs slow, and a device whose clock runs far ahead cannot win.
+- Each device reports a digest of its vault, so sync settings show which devices are in sync.
+- Each device repeats its sync records on every relay it connects to, so two devices that share only one working relay still find each other.
+- A device sends nothing until every relay it can reach has delivered what it holds, so it learns that device approval is on before it shares the vault.
+
+**Device approval (optional).** Off by default: anyone with the recovery phrase can add a device, as before. When you turn it on, every device already on the chain stays approved and a new device must be approved from one of them. Evicting a device gives the others a new key it does not get; that key is shared with hybrid X25519 + ML-KEM-768. With approval on, the phrase alone no longer recovers synced data: if you lose every approved device, only a backup brings your vault back. Approval cannot be turned off for that chain.
+
+**Older versions (v4 bridge).** A chain that existed before v5 keeps sending and reading the old protocol (v4) beside v5, so devices you have not updated keep syncing. The bridge turns itself off once every device this one has heard from has updated, or 90 days after this device first ran v5, whichever comes first. You can turn it off sooner in sync settings, and turning on device approval ends it. The bridge never carries folders, folder membership, or passkeys of a key type older versions cannot use, and what it brings in from an older device never removes them. A chain created on this version uses v5 only. A device that joins a chain after updating sends nothing in the v4 format until it has heard from the chain's other devices, and starts the bridge only if one of them still runs it or none runs v5 yet. When the bridge ends, the device replaces the copy of the vault it left on relays in the v4 format, which anyone with the phrase could read. A device that has not been updated keeps publishing its own v4 copy until it is.
+
+**Relay allowlists.** With v5 every device signs with its own key. Sync settings list each device's relay key, and, while the bridge runs, the chain key older versions use. To run your own relay, see the [self-hosted relay guide](docs/relay/README.md).
+
+**More than one chain.** A device can be on several chains, each with its own recovery phrase, devices and keys, for example one for personal accounts and one shared with a team. The chain you set up first is the default chain. Each top-level folder (a collection) can be bound to any of the chains this device is on, and its subfolders and entries follow it. Entries outside any folder, and collections you have never bound, stay on the default chain. Each chain sends only what it carries, so a device on one chain never receives collections bound only to another. A collection bound to two chains is bridged: this device copies its entries between them, and sync settings say so. Taking an entry or a collection off a chain removes it from that chain's other devices, unless another chain they are on still carries it. Deleting an entry removes it on every chain. A device that already received a passkey keeps a working copy until the passkey is re-registered at its site, whether you take it off the chain or evict the device. The v4 bridge runs on the default chain only.
 
 ---
 

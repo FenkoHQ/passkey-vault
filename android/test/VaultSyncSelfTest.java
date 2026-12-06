@@ -6,6 +6,7 @@ import java.lang.reflect.Proxy;
 import java.lang.reflect.Field;
 import java.util.HashMap;
 import java.util.Map;
+import org.json.JSONArray;
 import org.json.JSONObject;
 import sun.misc.Unsafe;
 
@@ -51,6 +52,38 @@ public final class VaultSyncSelfTest {
         ProviderVaultStore.saveSnapshot(context, "[" + record.replace("\"createdAt\":1", "\"createdAt\":1,\"updatedAt\":3") + "]", "[]", "{}", "null", "[]");
         require(ProviderVaultStore.loadPasskeys(context).size() == 1, "explicit restore was ignored");
         require("keep-prf".equals(ProviderVaultStore.loadPasskeys(context).get(0).toJson().optString("prfKey")), "lost PRF material");
+        // Sync v5 fields ride through a native sign (read, bump counter, write).
+        String v5 = record.replace("\"createdAt\":1", "\"createdAt\":1,\"updatedAt\":3,\"algorithm\":-7,\"hlc\":\"000000000003-0001-dev\"");
+        ProviderVaultStore.resetVault(context);
+        ProviderVaultStore.saveSnapshot(context, "[" + v5 + "]", "[]", "{}", "null", "[]");
+        ProviderVaultStore.PasskeyRecord signing = ProviderVaultStore.loadPasskeys(context).get(0);
+        signing.counter += 1;
+        ProviderVaultStore.upsertPasskey(context, signing);
+        JSONObject signed = ProviderVaultStore.loadSnapshot(context).getJSONArray("passkeys").getJSONObject(0);
+        require(signed.optInt("algorithm") == -7, "native sign dropped the key type");
+        require("000000000003-0001-dev".equals(signed.optString("hlc")), "native sign dropped the clock");
+        require(signed.optLong("updatedAt") == 3, "native sign moved the revision");
+        // The native signer has ES256, ML-DSA-44 and ML-DSA-65; other key types are skipped.
+        JSONObject base = new JSONObject(record);
+        require(ProviderVaultStore.PasskeyRecord.fromJson(base).algorithm() == -7, "legacy record must sign as ES256");
+        require(ProviderVaultStore.PasskeyRecord.fromJson(new JSONObject(record).put("algorithm", JSONObject.NULL)).algorithm() == -7, "null key type is ES256");
+        for (int signable : new int[]{-7, -48, -49}) {
+            ProviderVaultStore.PasskeyRecord typed = ProviderVaultStore.PasskeyRecord.fromJson(new JSONObject(record).put("algorithm", signable));
+            require(typed.isSignable() && typed.algorithm() == signable, "signable record rejected: " + signable);
+        }
+        for (Object other : new Object[]{-50, -8, "x"}) {
+            require(!ProviderVaultStore.PasskeyRecord.fromJson(new JSONObject(record).put("algorithm", other)).isSignable(), "unsupported record would be signed: " + other);
+        }
+        // A record unshared from every chain leaves; the web app owns the drop list.
+        ProviderVaultStore.resetVault(context);
+        ProviderVaultStore.saveSnapshot(context, "[" + record + "]", "[]", "{}", "null", "[]");
+        String dropped = "{\"drops\":[{\"kind\":\"passkey\",\"id\":\"p\",\"deletedAt\":9}]}";
+        ProviderVaultStore.saveSnapshot(context, "[" + record + "]", "[]", dropped, "null", "[]");
+        require(ProviderVaultStore.loadPasskeys(context).isEmpty(), "dropped passkey stayed");
+        JSONArray kept = ProviderVaultStore.loadSnapshot(context).getJSONObject("syncConfig").getJSONArray("deletions");
+        require(kept.length() == 0, "drop became a deletion");
+        ProviderVaultStore.saveSnapshot(context, "[" + record + "]", "[]", "{\"drops\":[]}", "null", "[]");
+        require(ProviderVaultStore.loadPasskeys(context).size() == 1, "shared-again passkey stayed out");
         String a = record.replace("\"createdAt\":1", "\"createdAt\":1,\"updatedAt\":4,\"label\":\"a\"");
         String z = a.replace("\"label\":\"a\"", "\"label\":\"z\"");
         ProviderVaultStore.saveSnapshot(context, "[" + a + "]", "[]", "{}", "null", "[]");
@@ -72,6 +105,9 @@ public final class VaultSyncSelfTest {
                 if (fixture.has("backupEligible")) {
                     require(winner.opt("backupEligible") instanceof Boolean
                             && winner.getBoolean("backupEligible") == fixture.getBoolean("backupEligible"), "fixture backup flags");
+                }
+                if (fixture.has("algorithm")) {
+                    require(winner.optInt("algorithm", 0) == fixture.getInt("algorithm"), "fixture key type");
                 }
             }
         }

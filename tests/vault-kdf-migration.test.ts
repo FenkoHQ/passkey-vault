@@ -14,7 +14,12 @@ import {
   useFakeStorage,
   type StorageData,
 } from './helpers/pin-background';
-import { ENCRYPTED_VAULT_VALUES, legacyVault, scryptVault } from './helpers/legacy-vault';
+import {
+  ENCRYPTED_VAULT_VALUES,
+  ENCRYPTED_VAULT_VALUES_0_13,
+  legacyVault,
+  scryptVault,
+} from './helpers/legacy-vault';
 
 jest.mock('../src/sync/sync-service', () => ({
   syncService: {
@@ -315,5 +320,105 @@ describe('an interrupted upgrade', () => {
     });
     expect(removed.success).toBe(true);
     expect(storage.totp_entries).toEqual(racing);
+  });
+});
+
+// 0.13 keeps folders, the sync journal and the seeds of extra chains under
+// the vault key too. A re-key that left one behind would strand it under a
+// key nothing derives any more.
+describe('the stores 0.13 added', () => {
+  const NEW_PIN = '731905';
+  const folders = {
+    folders: [{ id: 'work', name: 'Work', parentId: null, createdAt: 1, updatedAt: 2 }],
+    memberships: [{ recordKind: 'totp', recordId: totp.id, folderId: 'work', updatedAt: 3 }],
+  };
+  const syncJournal = {
+    schema: 1,
+    chainId: chain.chainId,
+    journal: [{ at: 1, kind: 'epoch-rotated', epoch: 3 }],
+    seen: {},
+    diverged: {},
+    joins: [],
+  };
+  const chainSeeds = { ['b'.repeat(32)]: 'b'.repeat(64) };
+  const ALL_VALUES = [...ENCRYPTED_VAULT_VALUES, ...ENCRYPTED_VAULT_VALUES_0_13];
+
+  beforeEach(() => {
+    for (const key of Object.keys(storage)) delete storage[key];
+    Object.assign(
+      storage,
+      legacyVault(PIN, {
+        passkeys: [passkey],
+        totpEntries: [totp],
+        syncConfig: chain,
+        folders,
+        syncJournal,
+        chainSeeds,
+      }),
+      { sync_config: { ...chain, seedHash: undefined } }
+    );
+  });
+
+  /** Unlock in a fresh worker and read the three stores back, strictly. */
+  async function storesWith(pin: string) {
+    const { send, secure } = await loadBackground();
+    const unlocked = await send({ type: 'UNLOCK_SECURE_STORAGE', payload: { password: pin } });
+    if (!unlocked.success) return null;
+    return {
+      folders: await secure.getFolders(),
+      syncJournal: await secure.getSyncJournal(),
+      chainSeeds: await secure.getChainSeeds(),
+    };
+  }
+
+  it('are re-encrypted by the upgrade, in the same write as the KDF record', async () => {
+    const legacy = vaultState();
+    const { send, secure } = await loadBackground();
+    local().set.mockClear();
+
+    expect(
+      (await send({ type: 'UNLOCK_SECURE_STORAGE', payload: { password: PIN } })).success
+    ).toBe(true);
+
+    const rekeys = local().set.mock.calls.filter(([items]) => isRekey(items));
+    expect(rekeys).toHaveLength(1);
+    expect(Object.keys(rekeys[0][0]).sort()).toEqual(['passext_vault_kdf', ...ALL_VALUES].sort());
+    for (const key of ALL_VALUES) expect(storage[key]).not.toEqual(legacy[key]);
+
+    expect(await secure.getFolders()).toEqual(folders);
+    expect(await secure.getSyncJournal()).toEqual(syncJournal);
+    expect(await secure.getChainSeeds()).toEqual(chainSeeds);
+    // And for the next worker, which has only the PIN and what is stored.
+    expect(await storesWith(PIN)).toEqual({ folders, syncJournal, chainSeeds });
+  });
+
+  it('follow a PIN change', async () => {
+    const { send } = await loadBackground();
+    await send({ type: 'UNLOCK_SECURE_STORAGE', payload: { password: PIN } });
+
+    const changed = await send({
+      type: 'CHANGE_MASTER_PASSWORD',
+      payload: { currentPassword: PIN, newPassword: NEW_PIN },
+    });
+
+    expect(changed.success).toBe(true);
+    expect(await storesWith(PIN)).toBeNull();
+    expect(await storesWith(NEW_PIN)).toEqual({ folders, syncJournal, chainSeeds });
+  });
+
+  it('are not written under the old key by a save that raced the upgrade', async () => {
+    const { send, secure } = await loadBackground();
+    await send({ type: 'UNLOCK_SECURE_STORAGE', payload: { password: PIN } });
+    const renamed = { ...folders, folders: [{ ...folders.folders[0], name: 'Office' }] };
+
+    // Both start under the old key; the save must land under the new one.
+    const change = send({
+      type: 'CHANGE_MASTER_PASSWORD',
+      payload: { currentPassword: PIN, newPassword: NEW_PIN },
+    });
+    const save = secure.storeFolders(renamed);
+    await Promise.all([change, save]);
+
+    expect((await storesWith(NEW_PIN))?.folders).toEqual(renamed);
   });
 });

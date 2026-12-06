@@ -22,6 +22,15 @@ import {
   type ExportFormat,
 } from '../porting';
 import { checkVaultSecret, type VaultSecretProblem } from '../crypto/vault-secret';
+import {
+  folderScope,
+  folderTree,
+  readFolderState,
+  FolderErrorCode,
+  MAX_FOLDER_DEPTH,
+  type FolderNode,
+  type FolderState,
+} from '../sync/folders';
 
 const DEFAULT_RELAYS = [
   'wss://vaultsync.fenko.nz',
@@ -68,6 +77,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   loadDeveloperSettings();
   loadExtensionInfo();
   fillExportFormats();
+  setupFolders();
 });
 
 // ==================== GENERAL ====================
@@ -131,8 +141,16 @@ function setupNavigation(): void {
       if (section === 'security') {
         refreshSecurityStatus();
       }
+      if (section === 'folders') {
+        void loadFolderSettings();
+      }
     });
   });
+
+  // e.g. options.html#folders, from the popup's folder button
+  const linked = window.location.hash.slice(1);
+  const target = Array.from(navItems).find((item) => item.getAttribute('data-section') === linked);
+  (target as HTMLElement | undefined)?.click();
 }
 
 // ==================== INTERCEPTION ====================
@@ -624,6 +642,7 @@ async function loadAdvancedSettings(): Promise<void> {
   const counterSelect = document.getElementById('counter-mode') as HTMLSelectElement | null;
   const aaguidSelect = document.getElementById('aaguid-mode') as HTMLSelectElement | null;
   const attachmentSelect = document.getElementById('attachment-mode') as HTMLSelectElement | null;
+  const mlDsaToggle = document.getElementById('mldsa-toggle') as HTMLInputElement | null;
   const resetBtn = document.getElementById('reset-flags-btn');
   if (
     !uvSelect ||
@@ -632,6 +651,7 @@ async function loadAdvancedSettings(): Promise<void> {
     !counterSelect ||
     !aaguidSelect ||
     !attachmentSelect ||
+    !mlDsaToggle ||
     !resetBtn
   ) {
     return;
@@ -647,6 +667,7 @@ async function loadAdvancedSettings(): Promise<void> {
     counterSelect.value = flags.signCounter;
     aaguidSelect.value = flags.aaguid;
     attachmentSelect.value = flags.attachment;
+    mlDsaToggle.checked = flags.mlDsa === 'on';
     setText('flags-preview', flagsPreview(flags));
   };
 
@@ -658,6 +679,7 @@ async function loadAdvancedSettings(): Promise<void> {
       signCounter: counterSelect.value,
       attachment: attachmentSelect.value,
       aaguid: aaguidSelect.value,
+      mlDsa: mlDsaToggle.checked ? 'on' : 'off',
     });
 
   let statusTimer: number | undefined;
@@ -673,7 +695,15 @@ async function loadAdvancedSettings(): Promise<void> {
   const stored = await sendMessage('GET_WEBAUTHN_FLAGS');
   render(normalizeWebAuthnFlags(stored.flags));
 
-  [uvSelect, counterSelect, aaguidSelect, attachmentSelect, beToggle, bsToggle].forEach((el) => {
+  [
+    uvSelect,
+    counterSelect,
+    aaguidSelect,
+    attachmentSelect,
+    beToggle,
+    bsToggle,
+    mlDsaToggle,
+  ].forEach((el) => {
     el.addEventListener('change', () => save(readInputs()));
   });
 
@@ -872,6 +902,7 @@ async function exportAllData(): Promise<void> {
   const file = buildExport(format, {
     passkeys: (response.passkeys || []) as never,
     totpEntries: (response.totpEntries || []) as never,
+    folders: response.folders as never,
   });
 
   const url = URL.createObjectURL(new Blob([file.content], { type: file.mimeType }));
@@ -880,6 +911,10 @@ async function exportAllData(): Promise<void> {
   a.download = file.fileName;
   a.click();
   URL.revokeObjectURL(url);
+
+  if (file.skippedPasskeys > 0) {
+    alert(t('optionsExportSkippedPasskeys', { count: file.skippedPasskeys }));
+  }
 }
 
 async function clearPasskeys(): Promise<void> {
@@ -905,6 +940,147 @@ async function factoryReset(): Promise<void> {
     return;
   }
   alert(t('optionsFactorySuccess'));
+}
+
+// ==================== FOLDERS ====================
+
+let folderState: FolderState = { folders: [], memberships: [] };
+
+// Indents a folder option by depth, since <option> ignores CSS padding.
+const FOLDER_INDENT = '\u00a0\u00a0\u00a0';
+const FOLDER_INDENT_PX = 16;
+
+const FOLDER_ERROR_KEYS: Record<string, string> = {
+  [FolderErrorCode.Name]: 'folderErrorName',
+  [FolderErrorCode.Missing]: 'folderErrorMissing',
+  [FolderErrorCode.Depth]: 'folderErrorDepth',
+  [FolderErrorCode.Cycle]: 'folderErrorCycle',
+};
+
+function setupFolders(): void {
+  const input = document.getElementById('folder-name-input') as HTMLInputElement | null;
+  const parent = document.getElementById('folder-parent-select') as HTMLSelectElement | null;
+  if (!input || !parent) return;
+
+  const add = async () => {
+    const created = await editFolders({
+      action: 'create',
+      name: input.value,
+      parentId: parent.value,
+    });
+    if (created) input.value = '';
+  };
+  document.getElementById('add-folder-btn')?.addEventListener('click', () => void add());
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') void add();
+  });
+  void loadFolderSettings();
+}
+
+async function loadFolderSettings(): Promise<void> {
+  const response = await sendMessage('LIST_FOLDERS');
+  if (!response.success) {
+    showFolderError(String(response.error || ''));
+    return;
+  }
+  hideFolderError();
+  folderState = readFolderState(response);
+  renderFolders();
+}
+
+/** Apply one edit in the background; the reply carries the new state. */
+async function editFolders(payload: Record<string, unknown>): Promise<boolean> {
+  const response = await sendMessage('EDIT_FOLDERS', payload);
+  if (!response.success) {
+    const key = FOLDER_ERROR_KEYS[String(response.code)];
+    showFolderError(key ? t(key, { depth: MAX_FOLDER_DEPTH }) : String(response.error || ''));
+    return false;
+  }
+  hideFolderError();
+  folderState = readFolderState(response);
+  renderFolders();
+  return true;
+}
+
+function showFolderError(message: string): void {
+  const el = document.getElementById('folder-error');
+  if (!el) return;
+  el.textContent = message;
+  el.hidden = false;
+}
+
+function hideFolderError(): void {
+  const el = document.getElementById('folder-error');
+  if (el) el.hidden = true;
+}
+
+/** "Top level" plus each folder that can take a child, indented by depth. */
+function parentOptions(nodes: FolderNode[], selected: string): string {
+  const options = nodes
+    .filter((node) => node.depth < MAX_FOLDER_DEPTH)
+    .map(
+      (node) =>
+        `<option value="${escapeHtml(node.id)}" ${node.id === selected ? 'selected' : ''}>` +
+        `${FOLDER_INDENT.repeat(node.depth - 1)}${escapeHtml(node.name)}</option>`
+    );
+  return [`<option value="">${escapeHtml(t('optionsFolderTopLevel'))}</option>`, ...options].join(
+    ''
+  );
+}
+
+function renderFolders(): void {
+  const list = document.getElementById('folder-list');
+  const empty = document.getElementById('folder-empty');
+  const parent = document.getElementById('folder-parent-select') as HTMLSelectElement | null;
+  if (!list || !empty || !parent) return;
+
+  const tree = folderTree(folderState.folders);
+  const chosen = parent.value;
+  parent.innerHTML = parentOptions(tree, chosen);
+  empty.style.display = tree.length === 0 ? 'block' : 'none';
+
+  // A folder cannot move into itself or anything below it.
+  list.innerHTML = tree
+    .map((node) => {
+      const subtree = folderScope(folderState.folders, node.id);
+      const targets = tree.filter((item) => !subtree.has(item.id));
+      const id = escapeHtml(node.id);
+      return `
+    <div class="domain-item folder-item">
+      <span class="folder-name" style="padding-inline-start: ${(node.depth - 1) * FOLDER_INDENT_PX}px">${escapeHtml(node.name)}</span>
+      <select data-move="${id}" title="${escapeHtml(t('optionsFolderMove'))}">${parentOptions(targets, node.parentId ?? '')}</select>
+      <button data-rename="${id}">${escapeHtml(t('optionsFolderRename'))}</button>
+      <button data-delete="${id}">${escapeHtml(t('commonDelete'))}</button>
+    </div>`;
+    })
+    .join('');
+
+  const nameOf = (id: string) => tree.find((node) => node.id === id)?.name || '';
+  list.querySelectorAll<HTMLSelectElement>('select[data-move]').forEach((select) => {
+    select.addEventListener('change', async () => {
+      const moved = await editFolders({
+        action: 'move',
+        id: select.dataset.move,
+        parentId: select.value,
+      });
+      if (!moved) renderFolders();
+    });
+  });
+  list.querySelectorAll<HTMLButtonElement>('button[data-rename]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const id = button.dataset.rename || '';
+      const name = prompt(t('optionsFolderRenamePrompt'), nameOf(id));
+      if (name !== null) void editFolders({ action: 'rename', id, name });
+    });
+  });
+  list.querySelectorAll<HTMLButtonElement>('button[data-delete]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const id = button.dataset.delete || '';
+      if (confirm(t('optionsFolderDeleteConfirm', { name: nameOf(id) }))) {
+        void editFolders({ action: 'delete', id });
+      }
+    });
+  });
 }
 
 // ==================== HELPERS ====================

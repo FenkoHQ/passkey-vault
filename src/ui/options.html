@@ -86,6 +86,23 @@
             </svg>
             <span data-i18n="navData">Import &amp; Export</span>
           </button>
+          <button class="nav-item" data-section="folders">
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path
+                d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
+              />
+            </svg>
+            <span data-i18n="navFolders">Folders</span>
+          </button>
           <button class="nav-item" data-section="security">
             <svg
               width="18"
@@ -497,6 +514,41 @@
           </div>
         </section>
 
+        <!-- Folders Section -->
+        <section id="section-folders" class="section">
+          <div class="section-header">
+            <h2 data-i18n="optionsFoldersTitle">Folders</h2>
+            <p class="section-desc" data-i18n="optionsFoldersDesc">
+              Group passkeys and 2FA codes. Folders nest up to four levels deep. Deleting a folder
+              moves what it holds to its parent. File a record from its details in the popup.
+            </p>
+          </div>
+
+          <div class="card">
+            <h3 data-i18n="optionsFolderNew">New folder</h3>
+            <div class="domain-input-row">
+              <input
+                type="text"
+                id="folder-name-input"
+                maxlength="64"
+                placeholder="Folder name"
+                data-i18n-placeholder="optionsFolderName"
+              />
+              <select id="folder-parent-select"></select>
+              <button id="add-folder-btn" class="btn btn-primary btn-sm">
+                <span data-i18n="commonAdd">Add</span>
+              </button>
+            </div>
+            <div id="folder-error" class="field-error" hidden></div>
+          </div>
+
+          <div class="card">
+            <h3 data-i18n="optionsFolderTree">Your folders</h3>
+            <div id="folder-list" class="domain-list"></div>
+            <p id="folder-empty" class="empty-hint" data-i18n="optionsNoFolders">No folders yet.</p>
+          </div>
+        </section>
+
         <section id="section-security" class="section">
           <div class="section-header">
             <h2 data-i18n="optionsSecurityTitle">Security</h2>
@@ -704,6 +756,22 @@
                 <option value="vault" data-i18n="optionsAaguidVault">Fenko Vault (default)</option>
                 <option value="zero" data-i18n="optionsAaguidZero">Anonymous (all zero)</option>
               </select>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="setting-row">
+              <div>
+                <h3 data-i18n="optionsMlDsaTitle">Post-quantum passkeys (ML-DSA)</h3>
+                <p class="card-hint" data-i18n="optionsMlDsaDesc">
+                  Create an ML-DSA passkey when a site prefers it to ES256. Turn off to create only
+                  ES256 passkeys. Existing passkeys keep their key type.
+                </p>
+              </div>
+              <label class="toggle">
+                <input type="checkbox" id="mldsa-toggle" />
+                <span class="toggle-slider"></span>
+              </label>
             </div>
           </div>
 

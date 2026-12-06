@@ -524,6 +524,31 @@ nav {
   background: var(--danger-soft);
 }
 
+/* ---------- Folders ---------- */
+.folder-item {
+  gap: 8px;
+}
+
+.folder-item .folder-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-item select {
+  width: auto;
+  max-width: 160px;
+  padding: 4px 28px 4px 8px;
+  font-size: 12px;
+}
+
+.domain-item.folder-item button {
+  width: auto;
+  padding: 0 8px;
+}
+
 .empty-hint {
   color: var(--text-subtle);
   font-size: 12.5px;

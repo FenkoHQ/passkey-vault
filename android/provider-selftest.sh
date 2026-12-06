@@ -26,6 +26,7 @@ javac --release 8 \
   "$ROOT/android/app/src/main/java/nz/fenko/passkeyvault/MainActivity.java" \
   "$ROOT/android/app/src/main/java/nz/fenko/passkeyvault/ProviderVaultStore.java" \
   "$ROOT/android/app/src/main/java/nz/fenko/passkeyvault/WebAuthnNative.java" \
+  "$ROOT/android/app/src/main/java/nz/fenko/passkeyvault/MlDsa.java" \
   "$ROOT/android/app/src/main/java/nz/fenko/passkeyvault/PasskeyCredentialProviderService.java" \
   "$ROOT/android/app/src/main/java/nz/fenko/passkeyvault/CredentialActionActivity.java" \
   "$ROOT/android/build/generated/nz/fenko/passkeyvault/R.java" \

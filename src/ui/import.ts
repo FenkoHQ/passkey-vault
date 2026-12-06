@@ -8,7 +8,6 @@
 
 import { formatCount, initAndLocalize, t } from '../i18n';
 import { initTheme } from '../theme';
-import { isEncryptedBackup, type EncryptedBackupFields } from '../crypto/backup-format';
 import {
   acceptedExtensions,
   materialize,
@@ -17,6 +16,7 @@ import {
   totpCsvTemplate,
   type MaterializedImport,
 } from '../porting';
+import { readEnvelope, UnsupportedBackupError, type SealedBackup } from '../porting/backup-format';
 
 (function () {
   'use strict';
@@ -128,22 +128,30 @@ import {
 
       await processContent(file.name, text);
     } catch (error) {
+      if (error instanceof UnsupportedBackupError) {
+        showStatus(t('importBackupTooNew'), 'error');
+        return;
+      }
       console.error('Error processing file:', error);
       showStatus(t('importFailedProcess', { error: (error as Error).message }), 'error');
     }
   }
 
-  /** Our own password-protected backup, in any format version, which must be decrypted first. */
-  function readEncryptedBackup(text: string): EncryptedBackupFields | null {
+  /**
+   * Our own password-protected backup (v1 or v2), which must be decrypted
+   * first. A newer format throws UnsupportedBackupError before any prompt.
+   */
+  function readEncryptedBackup(text: string): SealedBackup | null {
+    let data: unknown;
     try {
-      const data = JSON.parse(text);
-      return isEncryptedBackup(data) ? data : null;
+      data = JSON.parse(text);
     } catch {
       return null;
     }
+    return readEnvelope(data);
   }
 
-  async function processEncryptedBackup(fileData: EncryptedBackupFields): Promise<void> {
+  async function processEncryptedBackup(fileData: SealedBackup): Promise<void> {
     const password = await showImportPasswordPrompt();
     if (password === null) {
       showStatus(t('importCancelled'), 'info');
@@ -155,12 +163,10 @@ import {
     const response = await chrome.runtime.sendMessage({
       type: 'DECRYPT_BACKUP',
       payload: {
-        data: fileData.data,
+        data: fileData.ciphertext,
         iv: fileData.iv,
         salt: fileData.salt,
-        algorithm: fileData.algorithm,
         kdf: fileData.kdf,
-        kdfParams: fileData.kdfParams,
         password,
       },
     });
@@ -181,7 +187,8 @@ import {
     try {
       parsed = parseImport(fileName, text);
     } catch (error) {
-      showStatus((error as Error).message, 'error');
+      const tooNew = error instanceof UnsupportedBackupError;
+      showStatus(tooNew ? t('importBackupTooNew') : (error as Error).message, 'error');
       return;
     }
 
@@ -224,8 +231,11 @@ import {
 
     previewEl.classList.add('visible');
 
+    // A backup's folders are worth importing on their own, e.g. on a device
+    // that already has every record from sync.
     const total = result.passkeys.length + result.totpEntries.length;
-    if (total === 0 && repairs === 0) {
+    const folders = result.folders !== undefined;
+    if (total === 0 && repairs === 0 && !folders) {
       showStatus(t('importNothingNew'), 'info');
       reportWarnings(result);
       return;
@@ -247,6 +257,9 @@ import {
     }
     if (repairs > 0) {
       message = `${message} ${formatCount('importBackupRepairs', repairs)}`.trim();
+    }
+    if (folders) {
+      message = `${message} ${t('importFolders')}`.trim();
     }
     showStatus(message, 'info');
     reportWarnings(result);
@@ -340,11 +353,13 @@ import {
   async function performImport(): Promise<void> {
     if (
       !pending ||
-      pending.passkeys.length + pending.totpEntries.length + pending.backupRepairs.length === 0
+      (pending.passkeys.length + pending.totpEntries.length + pending.backupRepairs.length === 0 &&
+        pending.folders === undefined)
     ) {
       showStatus(t('importNoNew'), 'error');
       return;
     }
+    const folders = pending.folders !== undefined;
 
     try {
       const response = await chrome.runtime.sendMessage({
@@ -353,6 +368,7 @@ import {
           passkeys: pending.passkeys,
           totpEntries: pending.totpEntries,
           backupRepairs: pending.backupRepairs,
+          folders: pending.folders,
         },
       });
       if (!response.success) throw new Error(response.error || 'Import failed');
@@ -360,7 +376,7 @@ import {
       const added = Number(response.passkeys || 0) + Number(response.totpEntries || 0);
       const repaired = Number(response.backupRepaired || 0);
       const parts = [];
-      if (added > 0 || repaired === 0) {
+      if (added > 0 || (repaired === 0 && !folders)) {
         parts.push(
           t('importSucceeded', {
             passkeys: Number(response.passkeys || 0),
@@ -369,6 +385,9 @@ import {
         );
       }
       if (repaired > 0) parts.push(formatCount('importBackupRepaired', repaired));
+      if (folders) {
+        parts.push(t('importFoldersRestored'));
+      }
       showStatus(parts.join(' '), 'success');
 
       actionsEl.classList.add('hidden');
