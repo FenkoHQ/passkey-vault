@@ -66,6 +66,46 @@ Intercepts WebAuthn API calls and stores passkeys locally, bypassing the browser
 
 ---
 
+## Import and export: what has been tested
+
+Most import formats were written from the vendor's published format and are checked by automated tests against sample files. Only a few have been confirmed by someone importing a real export. Proton Pass passkeys were one of the unconfirmed ones, and they did not import until a user reported it.
+
+**Import**
+
+| Source                                                 | Passkeys     | MFA codes    |
+| ------------------------------------------------------ | ------------ | ------------ |
+| Fenko Vault backup                                     | Confirmed    | Confirmed    |
+| Proton Pass (JSON)                                     | Confirmed    | Samples only |
+| Bitwarden (JSON)                                       | Samples only | Samples only |
+| Dashlane (JSON)                                        | Samples only | Samples only |
+| Credential Exchange Format (Apple, Google and others)  | Samples only | Samples only |
+| 1Password (1PUX, CSV)                                  | Not read     | Samples only |
+| Bitwarden, Dashlane, KeePassXC, LastPass, Keeper (CSV) | Not read     | Samples only |
+| Google Authenticator (QR, text)                        | n/a          | Samples only |
+| Aegis, 2FAS, Ente Auth                                 | n/a          | Samples only |
+| andOTP, FreeOTP+, Raivo, LastPass Authenticator        | n/a          | Samples only |
+
+**Export**
+
+| Format                           | Read back by                        | Status       |
+| -------------------------------- | ----------------------------------- | ------------ |
+| Fenko Vault backup               | Another Fenko Vault                 | Confirmed    |
+| Credential Exchange Format (CXF) | Apple, Google, 1Password, Bitwarden | Samples only |
+| `otpauth://` list                | Aegis, Ente Auth, 2FAS              | Samples only |
+| CSV                              | Spreadsheets, Fenko Vault           | Samples only |
+
+- **Confirmed**: a real export was imported, or a real app read the file.
+- **Samples only**: automated tests pass on sample files; nobody has reported a real file yet.
+- **Not read**: Fenko Vault takes only MFA codes from that file. Most of these files hold no passkeys.
+
+### Help confirm a format
+
+If you use one of these apps, try it and [open an issue](https://github.com/FenkoHQ/passkey-vault/issues/new) with the result, whether it worked or not. Say which app and version wrote the file, which browser you imported in, and the exact message if it failed. "Bitwarden JSON, passkeys and MFA, Firefox, worked" is a useful report, and it moves a row to Confirmed.
+
+Do not attach a real export: it holds your private keys. If a sample would help, make a throwaway account, register a passkey on a test site such as [webauthn.io](https://webauthn.io), and export that.
+
+---
+
 ## Installation
 
 Already using Fenko Vault? Read the [upgrade guide](docs/UPGRADING.md) before updating your devices.
