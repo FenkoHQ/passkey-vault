@@ -261,6 +261,10 @@ jobs:
 
       # web-ext takes its API key and secret from WEB_EXT_API_KEY and
       # WEB_EXT_API_SECRET, which keeps them off the command line.
+      #
+      # Mozilla's review of a listed version takes longer than a job should
+      # wait, so the job ends once the upload has passed validation
+      # (--approval-timeout=0). --timeout still bounds the validation wait.
       - name: Sign and submit to AMO (listed channel)
         env:
           WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
@@ -269,7 +273,8 @@ jobs:
           ./node_modules/.bin/web-ext sign \
             --channel=listed \
             --source-dir=dist-firefox \
-            --timeout=900000
+            --timeout=900000 \
+            --approval-timeout=0
 
   publish-play:
     name: Publish to Google Play
