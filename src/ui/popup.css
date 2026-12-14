@@ -164,6 +164,13 @@ a:hover {
   min-height: 440px;
 }
 
+/* Both set display, which shadows the UA [hidden] rule. Restore it, or every
+   screen shows at once until the script picks one. */
+.container[hidden],
+.auth-screen[hidden] {
+  display: none;
+}
+
 /* ---------- Header ---------- */
 header {
   display: flex;

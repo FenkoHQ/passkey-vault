@@ -97,6 +97,8 @@ import { checkVaultSecret } from '../crypto/vault-secret';
   const codeCache = new Map<string, { code: string; expiresAt: number }>();
   const hotpRequests = new Map<string, Promise<string | undefined>>();
   const VAULT_FILTERS_KEY = 'vault_filters';
+  // Set by the background on a request it refused because the vault is locked.
+  const VAULT_LOCKED_CODE = 'VAULT_LOCKED';
   const FOLDER_FILTER_KEY = 'vault_folder_filter';
   // Indents a folder option by depth, since <option> ignores CSS padding.
   const FOLDER_INDENT = '\u00a0\u00a0\u00a0';
@@ -630,6 +632,16 @@ import { checkVaultSecret } from '../crypto/vault-secret';
         chrome.runtime.sendMessage({ type: 'LIST_TOTP_ENTRIES' }),
         chrome.runtime.sendMessage({ type: 'LIST_FOLDERS' }),
       ]);
+      // The lock-state check can fail or go stale; the background's refusal
+      // is the authority, so a locked vault always lands on the lock screen.
+      const isLocked = [passkeyResult, totpResult].some(
+        (result) => result?.code === VAULT_LOCKED_CODE
+      );
+      if (isLocked) {
+        showLockScreen();
+        return;
+      }
+
       if (!passkeyResult.success || !totpResult.success) {
         throw new Error(passkeyResult.error || totpResult.error || 'Failed to load vault');
       }
