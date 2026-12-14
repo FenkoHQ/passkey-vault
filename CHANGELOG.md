@@ -6,6 +6,16 @@ All notable changes to Passkey Vault are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-15
+
+### Fixed
+
+- The popup shows the unlock screen whenever the vault is locked. It could
+  open the vault view with "Failed to load passkeys" instead, which looked as
+  if the PIN had been skipped. No passkeys or codes were shown.
+- The popup no longer draws the unlock, setup and vault screens stacked on top
+  of each other while it starts.
+
 ## [0.14.1] - 2026-12-07
 
 ### Fixed
