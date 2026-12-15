@@ -1,0 +1,50 @@
+name: Retry iOS sync tests without a runner
+
+# GitHub cancels a job that waits 15 minutes for a hosted macOS runner, and
+# no workflow setting extends that wait. This puts such a run back in the
+# queue until a runner takes it. A run whose job did start is left alone, so
+# a real test failure is never retried.
+#
+#   iOS sync tests ──fails──▶ this workflow ──no runner?──▶ re-run
+#          ▲                                                   │
+#          └───────────────────────────────────────────────────┘
+on:
+  workflow_run:
+    workflows: ['iOS sync tests']
+    types: [completed]
+
+permissions:
+  actions: write
+
+env:
+  # Each attempt queues for up to 15 minutes, so this is about a day.
+  MAX_ATTEMPTS: 96
+
+jobs:
+  requeue:
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+    steps:
+      - name: Re-run when no runner picked the job up
+        run: |
+          if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+            echo "Attempt $ATTEMPT reached the limit of $MAX_ATTEMPTS; giving up."
+            exit 1
+          fi
+
+          # A job no runner acquired has no runner and no steps.
+          unstarted=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
+            --jq '[.jobs[] | select((.runner_id // 0) == 0 and (.steps | length) == 0)] | length')
+
+          if [ "$unstarted" -eq 0 ]; then
+            echo "Every job ran; this is a real failure, not a missing runner."
+            exit 0
+          fi
+
+          echo "Attempt $ATTEMPT got no runner; putting the run back in the queue."
+          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun"
